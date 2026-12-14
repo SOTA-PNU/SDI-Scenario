@@ -1,0 +1,44 @@
+<|channel|>analysis<|message|>We need to adjust controller. The robot collided with arena_mover_00 (likely a moving object not known). Need reactive avoidance using front lidar already, but maybe not enough because moving object appears later maybe from side. Also waypoint list may be poor: it goes from start (-9,-10.8) to (-6, -10.8) then (-4,-10.8) then north to y=15 then east to x=8 then goal. However the start is at (-9,-10.8). The robot collided early at t=14s, first collision with arena_mover_00 (maybe a moving forklift). The path goes straight east along y=-10.8 near bottom wall; moving object could cross path there. Need to incorporate avoidance using both front and back lidar? Or use 360 lidar to detect obstacles ahead in a sector.
+
+Simplify: Instead of static waypoints, we can use a simple reactive navigation: head directly to goal but avoid obstacles using lidar, with a potential field: if any lidar point within safety distance in front +/- 60°, turn away. Also keep waypoint list as just goal, but incorporate avoidance.
+
+Given constraints: we must keep the pursuit method? Not strictly; but we can design controller that follows waypoints but also avoid. The earlier waypoints may be unnecessary; we can just head to goal while avoiding.
+
+But the spec says we need to design waypoint list that avoids static obstacles. However we can keep same list but add more robust avoidance for moving objects that may intersect path. Also the robot started moving east along y=-10.8; moving object maybe crossing that line. We can add logic: if front lidar sees obstacle within avoid distance, turn away. Already we have that. But perhaps the moving object appears from side, not directly front, so front lidar may not detect early enough. Could use back lidar too, or 3d lidar. Simpler: use both front and back to detect any point within safety distance in a 180-degree forward half-plane (i.e., combine). Or we can sample points in a cone +/- 90°.
+
+Implementation: get front and back points, transform to robot frame (already in robot frame). Combine and check if any point within avoid distance and also with angle within +/- 90° (i.e., x>0). But back lidar points have negative x, we ignore.
+
+Also adjust avoidance distance maybe 1.0m.
+
+Also after avoidance, we should resume waypoint following.
+
+Potential issue: _AVOIDING flag may stay true too long; we set hysteresis.
+
+Also the robot may be stuck turning; but okay.
+
+Let's modify: compute front_pts = lidar2d_points("front"); also back_pts = lidar2d_points("back") but ignore.
+
+Compute distances for points with x > 0 (in front half). Use min distance.
+
+Also compute mean_angle for turning direction based on distribution of points: if obstacles more on left (positive y) turn right, else left.
+
+Add also check for side obstacles using 3d lidar perhaps.
+
+Simplify: Use front_pts only but include points within +/- 90° angle (i.e., y coordinate any). Already front lidar covers 360°, but points behind robot are also included; we only care about those with x>0.
+
+Thus modify detection: front_pts[:,0] > 0.
+
+Let's implement modifications.
+
+Also waypoint list: maybe need to go higher y earlier to avoid moving objects near bottom. Could set first waypoint y = -5 instead of -10.8 to go north earlier. Let's change waypoints: start to (-6, -8), (-4, -8), (-4, 15), (8,15), goal.
+
+But start is at -9,-10.8; moving to y=-8 moves north a bit before crossing bottom area.
+
+Implement _init_waypoints accordingly.
+
+Let's edit code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "\n# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\n# ----- Global state for the controller ------------------------------------\n_WAYPOINTS = None          # list of (x, y) tuples, last one is GOAL position\n_WP_IDX = 0                # index of the current waypoint we are heading to\n_AVOIDING = False          # True while we are executing a reactive avoidance turn\n\n# safety distance for reactive avoidance (meters)\n_AVOID_DIST = 0.9\n\ndef _wrap_angle(a):\n    \"\"\"Wrap angle to [-π, π].\"\"\"\n    return math.atan2(math.sin(a), math.cos(a))\n\n\ndef _init_waypoints():\n    \"\"\"Create a safe waypoint list that circumvents all known static obstacles.\n    The path moves north early to stay away from the bottom‑wall moving objects\n    that cross the arena near y ≈ -10 m.\n    \"\"\"\n    wp = [\n        (-6.0, -8.0),   # move east and a little north to clear the west‑shelf and bottom moving objects\n        (-4.0, -8.0),   # continue east, still south of most static obstacles\n        (-4.0, 15.0),   # go north high enough to be above box 06 and the NW fixed object\n        (8.0, 15.0),    # sweep east under the goal disc\n        (GOAL[0], GOAL[1])  # final waypoint = goal position\n    ]\n    return wp\n\n\ndef _front_obstacle_info():\n    \"\"\"Return (min_dist, mean_angle) for obstacles in front half‑plane.\n    Uses the front 2‑D lidar. Points with x > 0 are considered \"in front\".\n    \"\"\"\n    pts = lidar2d_points(\"front\")\n    if pts.shape[0] == 0:\n        return float('inf'), 0.0\n    front_mask = pts[:, 0] > 0.0\n    if not front_mask.any():\n        return float('inf'), 0.0\n    front_pts = pts[front_mask]\n    dists = np.linalg.norm(front_pts, axis=1)\n    min_dist = float(np.min(dists))\n    angles = np.arctan2(front_pts[:, 1], front_pts[:, 0])\n    mean_angle = float(np.mean(angles))\n    return min_dist, mean_angle\n\n\ndef controller(t, pose, env):\n    \"\"\"Waypoint‑following controller with simple reactive lidar avoidance.\n\n    The controller follows a pre‑computed waypoint list using the pursuit method\n    from the mission description.  While moving it checks the front 2‑D lidar; if\n    an obstacle is detected closer than _AVOID_DIST it stops forward motion and\n    turns away until the sector is clear again.\n    \"\"\"\n    global _WAYPOINTS, _WP_IDX, _AVOIDING\n\n    # ------------------------------------------------------------------\n    # Initialise the waypoint list on the first call.\n    # ------------------------------------------------------------------\n    if _WAYPOINTS is None:\n        _WAYPOINTS = _init_waypoints()\n        _WP_IDX = 0\n        _AVOIDING = False\n\n    x, y, yaw = pose\n\n    # ------------------------------------------------------------------\n    # Reactive avoidance using the front 2‑D lidar.\n    # ------------------------------------------------------------------\n    min_dist, mean_angle = _front_obstacle_info()\n\n    if _AVOIDING:\n        # Continue turning until the obstacle is safely away.\n        if min_dist > _AVOID_DIST + 0.2:\n            _AVOIDING = False\n        else:\n            w = -0.6 if mean_angle > 0 else 0.6\n            return 0.0, w, False\n\n    if min_dist < _AVOID_DIST:\n        _AVOIDING = True\n        w = -0.6 if mean_angle > 0 else 0.6\n        return 0.0, w, False\n\n    # ------------------------------------------------------------------\n    # Normal waypoint‑following logic (exactly the method proven to pass).\n    # ------------------------------------------------------------------\n    target = _WAYPOINTS[_WP_IDX]\n    tx, ty = target\n    dist = math.hypot(tx - x, ty - y)\n\n    # Advance to next waypoint (except for the final goal point)\n    if _WP_IDX < len(_WAYPOINTS) - 1 and dist < 0.35:\n        _WP_IDX += 1\n        target = _WAYPOINTS[_WP_IDX]\n        tx, ty = target\n        dist = math.hypot(tx - x, ty - y)\n\n    # Compute heading error\n    e = _wrap_angle(math.atan2(ty - y, tx - x) - yaw)\n\n    # Special handling for the final goal alignment\n    if _WP_IDX == len(_WAYPOINTS) - 1 and dist < 0.25:\n        e_align = _wrap_angle(GOAL[2] - yaw)\n        w = max(-0.6, min(0.6, 1.5 * e_align))\n        if abs(e_align) < 0.05:\n            return 0.0, 0.0, True\n        return 0.0, w, False\n\n    # Rotation‑in‑place if heading error is large\n    if abs(e) > 0.35:\n        v = 0.0\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n\n    w = max(-0.8, min(0.8, 1.5 * e))\n\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="
+}
+<|call|>

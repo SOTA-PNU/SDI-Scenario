@@ -1,0 +1,152 @@
+<|channel|>analysis<|message|>We need to implement three functions: plan_path, lookahead_target, follow_cmd.
+
+We must produce a path planner that works in this warehouse with static boxes. Must be deterministic, not random, use A* on grid. Must respect clearance_m and margin = clearance_m - 0.25 (as per base). The base will call plan_path with start_xy, goal_xy, clearance_m. Must return list of (x,y) points including start and goal.
+
+Simplify: Since map is known, we could precompute a straight line path if clearance is sufficient; else maybe return None. However need to pass all tests (a0~a3). Likely need to navigate around obstacles. Could use simple grid A* with 8-connectivity. Need to ensure deterministic ordering of neighbors.
+
+Implement grid: Determine resolution maybe 0.2 m (half robot width). Use clearance to inflate obstacles: we can use segment_clearance for checking edge between cells. Simpler: Use A* on continuous space by sampling points on a coarse grid (e.g., 0.2 m). For each cell, compute its world coordinate (center). Ensure that map_clearance >= clearance_m (center clearance). Use neighbor offsets in fixed order: e.g., (dx, dy) in [(1,0), (0,1), (-1,0), (0,-1), (1,1), (-1,1), (-1,-1), (1,-1)].
+
+Start and goal may not lie exactly on grid. We'll include start and goal as nodes. Connect start to nearest grid nodes that are reachable (segment clearance >= clearance_m). Similarly for goal.
+
+Simplify: Use A* on graph where nodes are start, goal, and all grid cells that are free (clearance >= clearance_m). Connect start/goal to neighboring free cells (including diagonals) if segment clearance passes.
+
+Number of cells: map bounds approx x:-10.3 to 9.35 (range ~19.65), y:-12.15 to 17.95 (~30.1). Using resolution 0.2 => about 100x150=15000 nodes, manageable.
+
+Implement A*:
+
+- Define grid origin at min_x, min_y.
+- Compute nx = int(math.ceil((max_x - min_x)/res)) +1 maybe.
+- For each cell (i,j) compute world coordinate: x = min_x + i*res, y = min_y + j*res.
+- Determine if clearance >= clearance_m (using map_clearance). If not, cell is blocked.
+
+- Use function idx = i + j*nx.
+
+- For start and goal, treat as separate nodes with coordinates start_xy and goal_xy.
+
+- Heuristic: Euclidean distance.
+
+- For neighbor expansions from a node:
+   - If node is start or goal, we need to consider connections to adjacent grid cells (including diagonals). Use same offsets.
+
+   - For grid node, neighbors are grid cells offset list, plus possibly start/goal if within one step? But we can treat start/goal as nodes and connect them to nearby cells as part of neighbor generation.
+
+Simplify: Insert start and goal into grid by snapping to nearest free cell that satisfies clearance and is close. But we need path start exactly at start_xy. Base checks that path[0] equals start_xy within tolerance (must be exactly?). In _base_loop_valid_path: it checks math.dist(path[0], start_xy) > 1e-6 -> must be exactly same coordinates. So we must include the exact start point as first point. Similarly last point must equal goal_xy exactly.
+
+Thus we need to include start and goal as nodes, and connect them to neighbor grid cells if segment clearance >= clearance_m.
+
+Implementation steps:
+
+- Compute grid of free cells.
+
+- Build adjacency lazily during A*: when expanding node, generate neighbor coordinates:
+
+   - If node is start: generate neighbor cells that are free and segment_clearance(start_xy, cell_center) >= clearance_m.
+
+   - If node is goal: similarly.
+
+   - If node is grid cell: generate neighbor cells (including diagonals) that are free and segment_clearance(cell_center, neighbor_center) >= clearance_m.
+
+   - Also possibly connect directly start to goal if clear.
+
+- Use heapq for open list.
+
+- Keep came_from dict mapping node identifier to predecessor.
+
+- Node identifier can be tuple: ('s') for start, ('g') for goal, or (i,j) for grid cells.
+
+- After path found, reconstruct list of points: start point, then for each grid cell in path, use its center coordinate, finally goal point.
+
+- Then we may want to simplify path by line simplification: The requirement mentions "A* 경로는 기준점(anchor)을 유지하며 연결 가능한 가장 먼 점을 추가하는 방식으로 직선 단순화". We could optionally skip, but base later uses lookahead_target to compute forward target. Simpler to return full grid path; it will still be valid. check_path will sample at 0.1 m intervals and verify clearance. Since grid resolution 0.2, segments are at most sqrt(2)*0.2 ~0.283, which is okay.
+
+- Must ensure deterministic neighbor order: define offsets list as above.
+
+Potential performance: A* over 15000 nodes fine.
+
+Edge cases: If no path, return None.
+
+Now lookahead_target(path, pose):
+
+Goal: find point on path ahead of robot projection between 0.3 and 2.0 m along arc length, also distance from robot <=1.0 m? Actually base uses target_path_limit_m = 1.0 to reject if projection distance >1.0. But lookahead_target just returns a point; base will guard it. The function should return a point (x,y) that is ahead along path at distance within [0.3,2.0] m from robot projection, but also not exceed 1.0 m from robot? The spec: "lookahead_target는 현재 pose의 경로 사영 위치에서 경로를 따라0.3~2.0m 앞인 (x, y)." Also "현재 선분 끝을 넘겨 코너를 가로지르지 말고, 통과 반경0.35m 안에서 다음 선분으로 전환". Also "현재 선분 끝을 넘기면 ...". Implementation: Compute projection of robot onto path using same method as base: use _base_loop_projection? Not accessible? It's defined earlier but not exported. We could re-implement similar logic: find nearest point on path to robot pose (x,y) and compute arc s along path. Then compute target_s = min(s + max(0.3, ...?), but we need to ensure target distance between 0.3 and 2.0. Choose target_s = s + clamp(0.3, 2.0, something). Actually we need to find a point ahead at distance within range; base will later adjust if out of range. So we can simply compute target_s = s + 0.5 (some default) but must ensure not exceed path length. However spec says "0.3~2.0m 앞인 경로 위 점을 반환". So we should return point at distance = clamp(0.3, 2.0, path_remaining) maybe choose the farthest within range? Simpler: compute target_s = s + 0.5 (or 1.0) but ensure within max 2.0 and not beyond path length. Could also compute target_s = min(s + 1.0, total_length) but ensure at least s+0.3 if possible. If remaining <0.3, then return None (so base will fallback). But spec says if remaining <0.3, they will fallback forward target. So returning None may cause base to treat as failure? In base loop, after calling lookahead_target, they call _base_loop_pair to ensure two numbers; if None, it will raise error. So we must always return a tuple (x,y). But we could return the last point (goal) if remaining <0.3? The base will later guard and may adjust.
+
+Better: compute remaining_path = total_length - s. If remaining_path < 0.3: we can return the point at total_length (i.e., last point). Base will detect no forward range and fallback.
+
+Implementation steps:
+
+- Use similar projection as _base_loop_projection to get robot projection s and fraction.
+
+We can copy that function logic (since defined earlier). We'll reimplement a simple version: iterate over segments, compute projection onto each segment, keep minimal distance, record s.
+
+- After we have s (arc length of projection) and total length.
+
+- Determine target_s = s + 0.5 (or maybe clamp to s + 0.3 min). But we need to ensure target_s - s within [0.3,2.0]. Choose target_s = s + 1.0 (mid) but capped to total length. Then compute distance_ahead = target_s - s. If distance_ahead <0.3: set target_s = min(s + 0.3, total_length). If total_length - s <0.3: target_s = total_length.
+
+- Compute point at target_s using similar point_at_s function.
+
+- Return that point.
+
+We also need to ensure that if the robot projection is beyond last point (i.e., s > total length), then we return goal.
+
+Now follow_cmd(pose, target_xy):
+
+Implement as spec: dist = hypot, e = wrap(atan2(ty-y, tx-x) - yaw). If abs(e)>0.35: v=0 else v = min(0.3, 0.5*dist+0.1). w = clamp(1.5*e, -0.4, 0.4). Return (v,w). Ensure finite.
+
+Implement wrap using math.atan2(sin, cos).
+
+Now we need to embed code inside EDIT REGION block only, no other modifications.
+
+We need to be careful to import needed modules: math, heapq, numpy as np already imported earlier globally. So we can use them.
+
+Implement plan_path:
+
+- Use global constants WALLS, map_clearance, segment_clearance, check_path already defined.
+
+- Determine bounds: we can use WALLS to limit grid.
+
+- Resolution: choose 0.2 maybe. To ensure connectivity with clearance up to 0.5, maybe 0.2 is fine.
+
+- Build free cell set: iterate i,j compute world coordinate (center). Use map_clearance(x,y) >= clearance_m.
+
+- Use neighbor offsets list.
+
+- Use heuristic = Euclidean distance to goal.
+
+- A*:
+
+   open list heap of (f, g, node_id)
+
+   g dict mapping node_id to cost from start.
+
+   came_from dict.
+
+   Node_id for start = 's', goal = 'g', grid = (i,j).
+
+   For start, compute g=0.
+
+   Expand: for each neighbor:
+
+      if neighbor is goal: check segment clearance from current point to goal.
+
+      else if neighbor is grid cell: check segment clearance between current point and neighbor_center.
+
+   Use segment_clearance for edge validation.
+
+   Edge cost = Euclidean distance between points.
+
+- When reaching goal, reconstruct path: start point, then for each grid cell in order, use its center, finally goal point.
+
+- Ensure path includes start and goal exactly.
+
+Potential performance: need to compute segment_clearance many times; okay.
+
+Edge case: start or goal may be inside obstacle (clearance zero). But start and goal are given as valid.
+
+Now we must ensure deterministic ordering: neighbor offsets list fixed.
+
+Implement tie-breaking in A*: when f equal, use g (lower) then maybe node id.
+
+Now implement.
+
+Let's craft code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code":"# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\ndef plan_path(start_xy, goal_xy, clearance_m):\n    \"\"\"Return a collision‑free polyline from start to goal respecting *clearance_m*.\n    A deterministic 8‑connected grid A* is used.  Grid resolution is 0.2 m which\n    gives a fine enough discretisation for the warehouse size while keeping the\n    search fast.  Cells whose centre has a map clearance < *clearance_m* are\n    considered blocked.  The start and goal points are kept exactly (the base\n    validates that the first/last points equal the supplied coordinates).\n    \"\"\"\n    import math, heapq\n    # ---- grid definition -------------------------------------------------\n    res = 0.2  # metres per cell – deterministic constant\n    wx0, wx1, wy0, wy1 = WALLS\n    # extend a little to ensure start/goal lie inside the grid even if they are\n    # exactly on a wall boundary.\n    min_x = wx0\n    max_x = wx1\n    min_y = wy0\n    max_y = wy1\n    nx = int(math.ceil((max_x - min_x) / res)) + 1\n    ny = int(math.ceil((max_y - min_y) / res)) + 1\n\n    # Pre‑compute which cells are free (centre clearance >= clearance_m).\n    free = [[False] * ny for _ in range(nx)]\n    for i in range(nx):\n        cx = min_x + i * res\n        for j in range(ny):\n            cy = min_y + j * res\n            if map_clearance(cx, cy) >= clearance_m:\n                free[i][j] = True\n\n    # Helper to convert cell index to world coordinate (centre of cell).\n    def cell_center(i, j):\n        return (min_x + i * res, min_y + j * res)\n\n    # ---- neighbour offsets (deterministic order) ------------------------\n    neigh_offsets = [\n        (1, 0), (0, 1), (-1, 0), (0, -1),\n        (1, 1), (-1, 1), (-1, -1), (1, -1)\n    ]\n\n    # ---- A* implementation ---------------------------------------------\n    start_id = ('s',)  # unique identifier for start\n    goal_id = ('g',)   # unique identifier for goal\n\n    # Heuristic: Euclidean distance to goal (ignoring clearance).\n    def heuristic(pt):\n        return math.hypot(pt[0] - goal_xy[0], pt[1] - goal_xy[1])\n\n    # Open list stores tuples (f, g, node_id, point)\n    open_heap = []\n    heapq.heappush(open_heap, (heuristic(start_xy), 0.0, start_id, start_xy))\n    g_score = {start_id: 0.0}\n    came_from = {}\n    visited = set()\n\n    # Function to test edge clearance between two points.\n    def edge_ok(p, q):\n        return segment_clearance(p, q) >= clearance_m\n\n    while open_heap:\n        f, g, node, pt = heapq.heappop(open_heap)\n        if node in visited:\n            continue\n        visited.add(node)\n        if node == goal_id:\n            # reconstruct path\n            path_pts = []\n            cur = node\n            while cur != start_id:\n                prev, cur_pt = came_from[cur]\n                path_pts.append(cur_pt)\n                cur = prev\n            path_pts.append(start_xy)\n            path_pts.reverse()\n            # ensure the last point is exactly goal_xy\n            if path_pts[-1] != goal_xy:\n                path_pts.append(goal_xy)\n            return path_pts\n        # generate neighbours\n        if node == start_id:\n            # neighbours are free grid cells reachable from start.\n            for i in range(nx):\n                for j in range(ny):\n                    if not free[i][j]:\n                        continue\n                    cell_pt = cell_center(i, j)\n                    if not edge_ok(start_xy, cell_pt):\n                        continue\n                    neighbor_id = (i, j)\n                    tentative_g = g + math.hypot(cell_pt[0] - pt[0], cell_pt[1] - pt[1])\n                    if neighbor_id in g_score and tentative_g >= g_score[neighbor_id]:\n                        continue\n                    g_score[neighbor_id] = tentative_g\n                    f_score = tentative_g + heuristic(cell_pt)\n                    heapq.heappush(open_heap, (f_score, tentative_g, neighbor_id, cell_pt))\n                    came_from[neighbor_id] = (node, cell_pt)\n            # also consider direct connection to goal.\n            if edge_ok(start_xy, goal_xy):\n                neighbor_id = goal_id\n                tentative_g = g + math.hypot(goal_xy[0] - pt[0], goal_xy[1] - pt[1])\n                if neighbor_id not in g_score or tentative_g < g_score[neighbor_id]:\n                    g_score[neighbor_id] = tentative_g\n                    f_score = tentative_g + 0.0\n                    heapq.heappush(open_heap, (f_score, tentative_g, neighbor_id, goal_xy))\n                    came_from[neighbor_id] = (node, goal_xy)\n            continue\n        # node is a grid cell\n        i, j = node\n        cur_pt = pt\n        # neighbours: other grid cells\n        for di, dj in neigh_offsets:\n            ni, nj = i + di, j + dj\n            if 0 <= ni < nx and 0 <= nj < ny and free[ni][nj]:\n                neighbor_pt = cell_center(ni, nj)\n                if not edge_ok(cur_pt, neighbor_pt):\n                    continue\n                neighbor_id = (ni, nj)\n                tentative_g = g + math.hypot(neighbor_pt[0] - cur_pt[0], neighbor_pt[1] - cur_pt[1])\n                if neighbor_id in g_score and tentative_g >= g_score[neighbor_id]:\n                    continue\n                g_score[neighbor_id] = tentative_g\n                f_score = tentative_g + heuristic(neighbor_pt)\n                heapq.heappush(open_heap, (f_score, tentative_g, neighbor_id, neighbor_pt))\n                came_from[neighbor_id] = (node, neighbor_pt)\n        # neighbour: goal directly\n        if edge_ok(cur_pt, goal_xy):\n            neighbor_id = goal_id\n            tentative_g = g + math.hypot(goal_xy[0] - cur_pt[0], goal_xy[1] - cur_pt[1])\n            if neighbor_id not in g_score or tentative_g < g_score[neighbor_id]:\n                g_score[neighbor_id] = tentative_g\n                f_score = tentative_g  # heuristic zero at goal\n                heapq.heappush(open_heap, (f_score, tentative_g, neighbor_id, goal_xy))\n                came_from[neighbor_id] = (node, goal_xy)\n    # No path found\n    return None\n\n\ndef lookahead_target(path, pose):\n    \"\"\"Return a point on *path* that lies 0.3‑2.0 m ahead of the robot's projection.\n    The function mirrors the logic of the base loop's forward target search but\n    is kept self‑contained.  If the remaining path length after the projection is\n    less than 0.3 m the last point of the path is returned (the base will later\n    handle the fallback).\n    \"\"\"\n    import math\n    # Helper: project a point onto the polyline and obtain arc length s.\n    def project_onto_path(pt, path_pts):\n        best = {'dist': float('inf'), 's': 0.0, 'point': path_pts[0], 'index': 0, 'fraction': 0.0, 'length': 0.0}\n        total = 0.0\n        for idx in range(len(path_pts) - 1):\n            p, q = path_pts[idx], path_pts[idx + 1]\n            dx, dy = q[0] - p[0], q[1] - p[1]\n            seg_len = math.hypot(dx, dy)\n            if seg_len < 1e-12:\n                continue\n            # projection parameter t on segment [0,1]\n            t = ((pt[0] - p[0]) * dx + (pt[1] - p[1]) * dy) / (seg_len * seg_len)\n            t = max(0.0, min(1.0, t))\n            proj = (p[0] + t * dx, p[1] + t * dy)\n            d = math.hypot(proj[0] - pt[0], proj[1] - pt[1])\n            if d < best['dist'] - 1e-12:\n                best.update({'dist': d, 's': total + t * seg_len,\n                             'point': proj, 'index': idx, 'fraction': t, 'length': seg_len})\n            total += seg_len\n        best['total'] = total\n        return best\n\n    robot_xy = pose[:2]\n    proj = project_onto_path(robot_xy, path)\n    s = proj['s']\n    total_len = proj['total']\n    remaining = total_len - s\n    # Desired look‑ahead distance – choose 1.0 m if possible, otherwise the farthest\n    # allowed within the remaining path.\n    desired = 1.0\n    if remaining < 0.3:\n        target_s = total_len\n    else:\n        target_s = s + max(0.3, min(desired, 2.0, remaining))\n    # Walk the polyline to the arc length target_s.\n    acc = 0.0\n    for a, b in zip(path, path[1:]):\n        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])\n        if acc + seg_len >= target_s:\n            remain = target_s - acc\n            if seg_len < 1e-12:\n                return a\n            frac = remain / seg_len\n            return (a[0] + frac * (b[0] - a[0]), a[1] + frac * (b[1] - a[1]))\n        acc += seg_len\n    # If we fall through, return the last point.\n    return path[-1]\n\n\ndef follow_cmd(pose, target_xy):\n    \"\"\"Pure‑pursuit style controller returning (v, w).\n    *v* is limited to [0, 0.3] m/s, *w* to [‑0.4, 0.4] rad/s.\n    \"\"\"\n    import math\n    x, y, yaw = pose\n    tx, ty = target_xy\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    # angle error wrapped to [-pi, pi]\n    e = math.atan2(dy, dx) - yaw\n    e = math.atan2(math.sin(e), math.cos(e))\n    if abs(e) > 0.35:\n        v = 0.0\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n    w = max(-0.4, min(0.4, 1.5 * e))\n    return v, w\n\n\ndef controller(t, pose, env):\n    return _base_control_loop(t, pose, env)\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

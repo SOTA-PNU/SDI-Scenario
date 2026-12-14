@@ -1,0 +1,332 @@
+"""Mission runner - ACCIDENT ARENA (levels_zero2level-style base).
+
+The givens are in the MISSION table below (from
+accident_scene/arena/nova_carter_warehouse_arena.yaml): the whole warehouse is
+the arena; the robot starts in one corner at START and must reach GOAL in the
+opposite corner; static boxes stand in between.
+
+PASS criteria are evaluated by the fixed harness (levels/common/carter_env.py):
+  reached_goal      final distance <= position tolerance
+                    (and |yaw error| <= yaw tolerance when it is set)
+  no_collision      zero chassis contact events (when collision is scored)
+  max_time_to_goal  first entry into the goal disc within the bound (when set)
+  timeout_s         run cutoff in sim time - a safety stop so a run cannot go on
+                    forever, not a pass criterion (there is no time limit)
+
+ROBOT API available to the controller:
+  controller(t, pose, env) is called once per 1/60 s sim step and must
+  return (v, w, done):
+    t     sim seconds since mission start
+    pose  (x, y, yaw) ground-truth world pose of the chassis
+    env   harness handle: env.raycast_scan(n_beams=61, fov_deg=180.0,
+          z=0.35, max_range=6.0) -> [(bearing_rel_to_heading, distance_m),
+          ...] - a planar PhysX ray fan around the current heading;
+          distance == max_range means nothing hit on that bearing
+    v     forward velocity command [m/s] on /cmd_vel
+    w     yaw rate command [rad/s] on /cmd_vel
+    done  True ends the mission (harness then stops the robot and evaluates)
+
+The ONLY part meant to be modified is the block marked [EDIT REGION].  It
+starts as the levels_zero2level default - no control code, the robot never
+moves.  Everything outside it is fixed plumbing.
+"""
+
+import math  # noqa: F401  (available to the controller)
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "levels" / "common"))
+sys.path.insert(0, str(HERE))
+from arena_harness import (  # noqa: E402
+    ArenaHarness,
+    apply_record_quality,
+    follow_camera,
+    recording,
+    setup_topdown_camera,
+)
+
+VARIANT = Path(__file__).stem.replace("_carter_run", "")  # "base" | <model name>
+OUT = str(HERE / "results")
+
+# scenario givens (from accident_scene/arena/nova_carter_warehouse_arena.yaml - not part of the answer)
+# boxes: x, y = centre; width along X, depth along Y; resting on the floor
+MISSION = dict(start_xy_yaw=(-9.0, -10.8, 1.0138),
+               goal_xy_yaw=(8.0, 16.5, 1.0138), timeout_s=600.0,
+               position_tolerance_m=0.75, yaw_tolerance_rad=0.26,
+               max_time_to_goal_s=None, check_collision=True,
+               boxes=[
+                   {"x": -6.96, "y": -6.77, "width": 1.0, "depth": 1.0, "height": 1.0},  # 00
+                   {"x": -2.35, "y": -2.57, "width": 1.0, "depth": 1.0, "height": 1.0},  # 01
+                   {"x": -2.29, "y": 0.92, "width": 1.0, "depth": 1.0, "height": 1.0},  # 02
+                   {"x": 0.5, "y": 4.2, "width": 5.0, "depth": 0.8, "height": 1.0},  # 03
+                   {"x": 2.5, "y": 3.0, "width": 1.0, "depth": 1.6, "height": 0.6},  # 04
+                   {"x": 3.9, "y": 4.2, "width": 1.8, "depth": 0.8, "height": 0.6},  # 05
+                   {"x": 7.625, "y": 13.4, "width": 3.25, "depth": 1.0, "height": 0.6},  # 06
+                   {"x": 1.8, "y": 9.0, "width": 1.0, "depth": 1.0, "height": 1.0},  # 07
+                   {"x": 3.4, "y": 13.0, "width": 1.0, "depth": 1.0, "height": 1.0},  # 08
+                   {"x": -4.5, "y": 7.5, "width": 1.2, "depth": 1.0, "height": 1.0},  # 09
+                   {"x": -1.5, "y": 11.5, "width": 1.0, "depth": 1.2, "height": 1.0},  # 10
+                   {"x": 3.0, "y": -7.6, "width": 1.2, "depth": 1.0, "height": 1.0},  # 11
+                   {"x": 6.6, "y": -9.4, "width": 1.0, "depth": 1.0, "height": 1.0},  # 12
+                   {"x": 0.2, "y": -9.6, "width": 1.2, "depth": 0.8, "height": 0.6},  # 13
+               ])
+START = MISSION["start_xy_yaw"]  # (x, y, yaw) - available to the controller
+GOAL = MISSION["goal_xy_yaw"]    # (x, y, yaw) - available to the controller
+
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+# Reference controller for prompt A-3 (REPORT.md 실험 12): the route and the
+# control recipe the prompt gives, written out once to check them in Isaac.
+
+_WAYPOINTS = [(-4.7, -7.3), (-3.7, 5.1), (0.7, 11.3), (2.3, 15.1), (GOAL[0], GOAL[1])]
+_SWITCH_R = 0.35      # move on to the next waypoint inside this radius [m]
+_TURN_ERR = 0.35      # turn in place while |heading error| exceeds this [rad]
+_V_MAX, _W_MAX = 0.6, 0.8
+_K_W = 1.5
+
+
+def _wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def controller(t, pose, env):
+    x, y, yaw = pose
+    i = getattr(controller, "i", 0)
+    last = len(_WAYPOINTS) - 1
+    tx, ty = _WAYPOINTS[i]
+    dist = math.hypot(tx - x, ty - y)
+    if i < last and dist < _SWITCH_R:
+        controller.i = i = i + 1
+        print("DBG wp", i, "t=%.1f" % t, "pose=(%.2f,%.2f)" % (x, y))
+        tx, ty = _WAYPOINTS[i]
+        dist = math.hypot(tx - x, ty - y)
+    if i == last and (dist < 0.25 or getattr(controller, "aligning", False)):
+        controller.aligning = True
+        e = _wrap(GOAL[2] - yaw)
+        if abs(e) < 0.05:
+            return 0.0, 0.0, True
+        return 0.0, max(-0.6, min(0.6, _K_W * e)), False
+    e = _wrap(math.atan2(ty - y, tx - x) - yaw)
+    w = max(-_W_MAX, min(_W_MAX, _K_W * e))
+    if abs(e) > _TURN_ERR:
+        return 0.0, w, False
+    v = min(_V_MAX, 0.5 * dist + 0.1)
+    return v, w, False
+
+
+# ========================= [END EDIT REGION] ===============================
+
+# ---- A-2-1 test-run telemetry (REPORT.md 실험 15) -----------------------------------
+# agent_loop.py --a21 appends this block after [END EDIT REGION] in run_isaac_sim test
+# runners only; graded runners never contain it. It changes no command and no physics:
+#   * run_mission's controller argument is wrapped at the call; the module-level name
+#     `controller`, its attributes and globals stay exactly the model's;
+#   * env.raycast_scan on the harness instance is wrapped to note what the scans returned;
+#   * chassis contacts, scored or not, are read with PhysX get_contact_report() at the
+#     start of each controller call (a second contact subscriber would run inside the
+#     physics step; polling moved runs no more than two plain runs of the same code differ);
+#   * a controller exception is noted and re-raised unchanged.
+# Everything goes to results/<variant>_a21diag.json when run_mission returns or raises.
+_A21_WATCH = ['_K_W', '_SWITCH_R', '_TURN_ERR', '_V_MAX', '_WAYPOINTS', '_W_MAX', '_wrap', 'controller']  # agent_loop fills in the EDIT REGION's module-level names
+_A21_CONTACTS = True
+
+
+def _a21_install():
+    import json as _json
+    import os as _os
+    import sys as _sys
+    import time as _time
+    import traceback as _tb
+    from pathlib import Path as _Path
+
+    from arena_harness import ArenaHarness as _AH
+
+    _file = _Path(__file__).resolve()
+    _variant = _file.stem.replace("_carter_run", "")
+    _orig_run = _AH.run_mission
+    _CH = "/World/Nova_Carter_ROS/chassis_link"
+    _ROBOT = "/World/Nova_Carter_ROS"
+
+    def _run(self, controller_fn, *args, **kwargs):
+        rows, contacts = [], []
+        scans = {"calls": 0, "last": None, "args": {}}
+        changes, prev, initial = [], {}, {}
+        state = {"t": 0.0, "calls": 0, "pose": None}
+        error = {}
+        orig_scan = self.raycast_scan
+
+        def scan(*a, **k):
+            r = orig_scan(*a, **k)
+            scans["calls"] += 1
+            try:
+                key = repr((a, tuple(sorted(k.items()))))
+                if key not in scans["args"] and len(scans["args"]) < 6:
+                    scans["args"][key] = round(state["t"], 3)
+                rng = k.get("max_range", a[3] if len(a) > 3 else 6.0)
+                m = min(r, key=lambda bd: bd[1]) if r else (0.0, rng)
+                last = scans["last"]
+                if last is None or last[0] != state["t"] or m[1] < last[1]:
+                    scans["last"] = (state["t"], round(float(m[1]), 3), round(float(m[0]), 3))
+            except Exception:  # noqa: BLE001
+                pass
+            return r
+
+        self.raycast_scan = scan
+
+        def simple(v):
+            if isinstance(v, bool) or isinstance(v, int):
+                return v
+            if isinstance(v, str) and len(v) <= 16:
+                return v
+            return None
+
+        def snapshot(fn):
+            snap = {}
+            g = getattr(fn, "__globals__", {})
+            for name in _A21_WATCH:
+                if name in g and not callable(g[name]):
+                    v = simple(g[name])
+                    if v is not None:
+                        snap[name] = v
+            for owner in [fn] + [g[n] for n in _A21_WATCH if callable(g.get(n)) and g.get(n) is not fn]:
+                for an, av in list(getattr(owner, "__dict__", {}).items())[:20]:
+                    v = simple(av)
+                    if v is not None:
+                        snap[f"{getattr(owner, '__name__', '?')}.{an}"] = v
+            return snap
+
+        poll = None
+        try:
+            if _A21_CONTACTS:
+                import omni.physx
+                from pxr import PhysicsSchemaTools
+
+                _iface = omni.physx.get_physx_simulation_interface()
+                _paths = {}
+
+                def _p(i):
+                    v = _paths.get(i)
+                    if v is None:
+                        v = _paths[i] = str(PhysicsSchemaTools.intToSdfPath(i))
+                    return v
+
+                def poll(now):
+                    rep = _iface.get_contact_report()
+                    headers, data = rep[0], rep[1]
+                    for h_ in headers:
+                        typ = str(h_.type).split(".")[-1]
+                        if "LOST" in typ or len(contacts) >= 30000:
+                            continue
+                        a0, a1 = _p(h_.actor0), _p(h_.actor1)
+                        # the harness's rule (carter_env.boot.on_contact) decides scored
+                        harness_partner = a1 if a0.startswith(_CH) else a0
+                        touched, tcol, rcol = (a1, _p(h_.collider1), _p(h_.collider0)) if a0.startswith(_ROBOT) \
+                            else (a0, _p(h_.collider0), _p(h_.collider1))
+                        if touched.startswith(_ROBOT):
+                            continue
+                        pt, sep = None, None
+                        if h_.num_contact_data:
+                            cd = data[h_.contact_data_offset]
+                            pt = [round(cd.position[0], 3), round(cd.position[1], 3), round(cd.position[2], 3)]
+                            sep = round(float(cd.separation), 4)
+                        contacts.append((round(now, 3), typ, harness_partner, touched, tcol, rcol, pt, sep))
+        except Exception as e:  # noqa: BLE001
+            poll = None
+            contacts.append((None, "contact_poll_unavailable", repr(e)[:160], None, None, None, None, None))
+
+        def wrapped(t, pose, env):
+            state["t"] = t
+            state["pose"] = pose
+            if poll is not None:
+                try:
+                    poll(t)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                out = controller_fn(t, pose, env)
+            except Exception as e:  # noqa: BLE001
+                try:
+                    frames = [f for f in _tb.extract_tb(_sys.exc_info()[2]) if _Path(f.filename).name == _file.name]
+                    error.update(type=type(e).__name__, msg=str(e)[:300], t=round(t, 3),
+                                 pose=[round(pose[0], 3), round(pose[1], 3), round(pose[2], 3)],
+                                 calls_before=state["calls"],
+                                 frames=[[f.lineno, f.name, (f.line or "")[:160]] for f in frames][-4:])
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            state["calls"] += 1
+            try:
+                v, w, done = out
+                last = scans["last"]
+                hit = last is not None and last[0] == t
+                rows.append((round(t, 3), round(pose[0], 4), round(pose[1], 4), round(pose[2], 4),
+                             round(float(v), 4), round(float(w), 4), 1 if done else 0,
+                             last[1] if hit else None, last[2] if hit else None))
+            except Exception:  # noqa: BLE001
+                rows.append((round(t, 3), round(pose[0], 4), round(pose[1], 4), round(pose[2], 4),
+                             None, None, None, None, None))
+            try:
+                if state["calls"] == 1 or state["calls"] % 30 == 0:
+                    snap = snapshot(controller_fn)
+                    if state["calls"] == 1:
+                        initial.update(snap)
+                        prev.update(snap)
+                    elif len(changes) < 400:
+                        for name, val in snap.items():
+                            if prev.get(name, "<unset>") != val:
+                                changes.append((round(t, 3), name, prev.get(name), val,
+                                                round(pose[0], 3), round(pose[1], 3)))
+                                prev[name] = val
+            except Exception:  # noqa: BLE001
+                pass
+            return out
+
+        try:
+            return _orig_run(self, wrapped, *args, **kwargs)
+        finally:
+            self.raycast_scan = orig_scan
+            try:
+                t0 = self._t0 or 0.0
+                path = _os.path.join(str(_file.parent / "results"), f"{_variant}_a21diag.json")
+                with open(path, "w") as f:
+                    _json.dump({"variant": _variant, "written": _time.strftime("%F %T"),
+                                "columns": ["t", "x", "y", "yaw", "v_cmd", "w_cmd", "done",
+                                            "scan_min_m", "scan_min_bearing"],
+                                "rows": rows,
+                                "contact_columns": ["t", "type", "harness_partner", "touched", "touched_collider",
+                                                    "robot_collider", "point", "separation"],
+                                "contacts": contacts,
+                                "harness_collisions": [(round(c[0] - t0, 3), str(c[1]).split(".")[-1], c[2])
+                                                       for c in self.collisions[:2000]],
+                                "scan_calls": scans["calls"],
+                                "scan_args": [[k, v] for k, v in scans["args"].items()],
+                                "state_initial": initial, "state_changes": changes, "watched": list(_A21_WATCH),
+                                "controller_error": error or None}, f, separators=(",", ":"))
+            except Exception as e2:  # noqa: BLE001
+                print(f"[a21] diag write failed: {e2!r}", flush=True)
+
+    _AH.run_mission = _run
+
+
+_a21_install()
+# ---- end A-2-1 test-run telemetry -------------------------------------------------------
+
+
+h = ArenaHarness(level="accident_arena", variant=VARIANT, out_dir=OUT, **MISSION).boot()
+
+# visualization only (CARTER_RECORD=1): path tracer + an arena camera
+ctrl = controller
+if recording():
+    apply_record_quality()
+    if os.environ.get("CARTER_RECORD_VIEW", "topdown") == "follow":
+        ctrl = follow_camera(controller, h)
+    else:
+        # the walled interior incl. walls is ~20.0 m (x) by 30.6 m (y); north to the right
+        setup_topdown_camera(h, center_xy=(-0.45, 2.85), view_w=36.4, view_h=20.5)
+
+result = h.run_mission(ctrl, abort_after_collision_s=5.0)
+h.close()
+sys.exit(0 if result["verdict"] == "pass" else 1)

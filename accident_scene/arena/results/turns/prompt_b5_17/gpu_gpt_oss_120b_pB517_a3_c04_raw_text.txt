@@ -1,0 +1,82 @@
+<|channel|>analysis<|message|>Now path planning fell back to direct line again because min_clear=0.00 (the segment from start to goal has 0 clearance due to obstacles). So our node generation didn't produce a viable path; maybe offset corners insufficient to navigate complex obstacles.
+
+Simplify: Instead of visibility graph, we can just let choose_command handle static obstacles by setting target to GOAL directly but also use a simple "wall following" behavior? But earlier direct line caused stop because map clearance is zero; choose_command picks stop.
+
+We need a path that goes around obstacles. Could use a simple grid-based A* with 1m resolution, using map_clearance to filter cells with clearance > 0.3. That might produce path.
+
+Implement a coarse grid covering arena bounds. Use BFS/A*.
+
+Arena bounds: WALLS = (-10.30, 9.35, -12.15, 17.95). We'll discretize with step 0.5 m maybe. Compute cells, neighbors 8-direction. Use heuristic Euclidean.
+
+Implement once at start.
+
+Let's implement simple A*.
+
+We need to map coordinates to grid indices. Use offset.
+
+Implement _grid_path().
+
+Given time constraints, we can implement simple Dijkstra on grid.
+
+Pseudo:
+
+def _grid_path():
+    global _PATH, _PATH_IDX
+    step = 0.5
+    wx0, wx1, wy0, wy1 = WALLS
+    xs = np.arange(wx0, wx1+step, step)
+    ys = np.arange(wy0, wy1+step, step)
+    # create dict of free cells where map_clearance(x,y) >= _SAFETY_MARGIN
+    free = set()
+    for i,x in enumerate(xs):
+        for j,y in enumerate(ys):
+            if map_clearance(x,y) >= _SAFETY_MARGIN:
+                free.add((i,j))
+    # convert start/goal to nearest grid cell
+    def nearest_cell(px,py):
+        i = int(round((px - wx0)/step))
+        j = int(round((py - wy0)/step))
+        return (i,j)
+    start_cell = nearest_cell(START[0], START[1])
+    goal_cell = nearest_cell(GOAL[0], GOAL[1])
+    # A*
+    open_set = []
+    heapq.heappush(open_set, (0+math.hypot(goal_cell[0]-start_cell[0], goal_cell[1]-start_cell[1]), 0, start_cell, None))
+    came_from = {}
+    g_score = {start_cell:0}
+    while open_set:
+        _, g, current, parent = heapq.heappop(open_set)
+        if current == goal_cell:
+            # reconstruct
+            path_cells = [current]
+            while parent is not None:
+                path_cells.append(parent)
+                parent = came_from[parent]
+            path_cells.reverse()
+            # convert to world coords (center of cell)
+            _PATH = [(wx0 + i*step, wy0 + j*step) for i,j in path_cells]
+            _PATH_IDX=1
+            return
+        if current in came_from:
+            continue
+        came_from[current]=parent
+        i,j=current
+        for di in (-1,0,1):
+            for dj in (-1,0,1):
+                if di==0 and dj==0: continue
+                ni,nj=i+di,j+dj
+                neighbor=(ni,nj)
+                if neighbor not in free: continue
+                tentative_g = g + math.hypot(di*step, dj*step)
+                if neighbor not in g_score or tentative_g<g_score[neighbor]:
+                    g_score[neighbor]=tentative_g
+                    f = tentative_g + math.hypot(goal_cell[0]-ni, goal_cell[1]-nj)
+                    heapq.heappush(open_set,(f, tentative_g, neighbor, current))
+    # fallback
+    _PATH=[(START[0],START[1]),(GOAL[0],GOAL[1])]
+
+We'll replace previous planning with this grid approach.
+
+Let's implement.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim<|message|>{"code":"# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\nimport heapq\nimport numpy as np\n\ndef _wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef _clamp(v, lo, hi):\n    return max(lo, min(hi, v))\n\n# ---------- path planning ----------\n_PATH = None\n_PATH_IDX = 0\n_SAFETY_MARGIN = 0.30  # clearance needed from static map objects (m)\n_GRID_STEP = 0.5       # coarse grid resolution (m)\n\ndef _grid_path():\n    \"\"\"Compute a simple A* path on a coarse grid respecting the safety margin.\"\"\"\n    global _PATH, _PATH_IDX\n    wx0, wx1, wy0, wy1 = WALLS\n    xs = np.arange(wx0, wx1 + _GRID_STEP, _GRID_STEP)\n    ys = np.arange(wy0, wy1 + _GRID_STEP, _GRID_STEP)\n    # set of free cells\n    free = set()\n    for i, x in enumerate(xs):\n        for j, y in enumerate(ys):\n            if map_clearance(x, y) >= _SAFETY_MARGIN:\n                free.add((i, j))\n    def nearest_cell(px, py):\n        i = int(round((px - wx0) / _GRID_STEP))\n        j = int(round((py - wy0) / _GRID_STEP))\n        return (i, j)\n    start_cell = nearest_cell(START[0], START[1])\n    goal_cell = nearest_cell(GOAL[0], GOAL[1])\n    # A*\n    open_heap = []\n    heapq.heappush(open_heap, (0.0, 0.0, start_cell, None))  # f, g, node, parent\n    came_from = {}\n    g_score = {start_cell: 0.0}\n    while open_heap:\n        f, g, current, parent = heapq.heappop(open_heap)\n        if current == goal_cell:\n            # reconstruct path\n            path_cells = [current]\n            while parent is not None:\n                path_cells.append(parent)\n                parent = came_from[parent]\n            path_cells.reverse()\n            _PATH = [(wx0 + i * _GRID_STEP, wy0 + j * _GRID_STEP) for i, j in path_cells]\n            _PATH_IDX = 1\n            # DBG stats\n            seg_mins = [segment_clearance(_PATH[i], _PATH[i+1]) for i in range(len(_PATH)-1)]\n            min_clear = min(seg_mins) if seg_mins else float('inf')\n            total_len = sum(math.hypot(_PATH[i+1][0]-_PATH[i][0], _PATH[i+1][1]-_PATH[i][1]) for i in range(len(_PATH)-1))\n            print(f\"DBG path pts={len(_PATH)} len={total_len:.2f} min_clear={min_clear:.2f}\")\n            return\n        if current in came_from:\n            continue\n        came_from[current] = parent\n        i, j = current\n        for di in (-1, 0, 1):\n            for dj in (-1, 0, 1):\n                if di == 0 and dj == 0:\n                    continue\n                ni, nj = i + di, j + dj\n                neighbor = (ni, nj)\n                if neighbor not in free:\n                    continue\n                tentative_g = g + math.hypot(di * _GRID_STEP, dj * _GRID_STEP)\n                if neighbor not in g_score or tentative_g < g_score[neighbor]:\n                    g_score[neighbor] = tentative_g\n                    heuristic = math.hypot(goal_cell[0] - ni, goal_cell[1] - nj)\n                    heapq.heappush(open_heap, (tentative_g + heuristic, tentative_g, neighbor, current))\n    # fallback if no path found\n    _PATH = [(START[0], START[1]), (GOAL[0], GOAL[1])]\n    _PATH_IDX = 1\n    print(\"DBG path fallback direct\")\n\ndef _next_target(pose):\n    global _PATH_IDX\n    if _PATH is None:\n        _grid_path()\n    while _PATH_IDX < len(_PATH):\n        tx, ty = _PATH[_PATH_IDX]\n        if math.hypot(tx - pose[0], ty - pose[1]) < 0.35:\n            _PATH_IDX += 1\n            continue\n        break\n    if _PATH_IDX >= len(_PATH):\n        return GOAL[:2]\n    return _PATH[_PATH_IDX]\n\ndef controller(t, pose, env):\n    target_xy = _next_target(pose)\n    x, y, yaw = pose\n    dx, dy = target_xy[0] - x, target_xy[1] - y\n    dist = math.hypot(dx, dy)\n    angle_to_target = math.atan2(dy, dx)\n    e = _wrap_angle(angle_to_target - yaw)\n    # final goal handling\n    at_goal = (abs(x - GOAL[0]) < 0.25 and abs(y - GOAL[1]) < 0.25)\n    if at_goal:\n        e_goal = _wrap_angle(GOAL[2] - yaw)\n        v_f, w_f = 0.0, _clamp(1.5 * e_goal, -0.4, 0.4)\n        v, w, info = choose_command(v_f, w_f, GOAL[:2])\n        if abs(v) < 1e-6 and abs(w) < 1e-6 and abs(e_goal) < 0.05:\n            return 0.0, 0.0, True\n        return v, w, False\n    if abs(e) > 0.35:\n        v_f, w_f = 0.0, _clamp(1.5 * e, -0.4, 0.4)\n    else:\n        v_f = min(0.3, 0.5 * dist + 0.1)\n        w_f = _clamp(1.5 * e, -0.4, 0.4)\n    v, w, info = choose_command(v_f, w_f, target_xy)\n    print(f\"DBG ctrl t={t:.2f} pose=({x:.2f},{y:.2f},{yaw:.2f}) target=({target_xy[0]:.2f},{target_xy[1]:.2f}) v_f={v_f:.2f} w_f={w_f:.2f} chosen=({v:.2f},{w:.2f})\")\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="}<|call|>

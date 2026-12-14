@@ -1,0 +1,65 @@
+<|channel|>analysis<|message|>We need to produce code for controller that does path planning using A* on grid, follow path, replan when blocked >10s, and use choose_command with sensor data for dynamic obstacles.
+
+We need to implement within edit region only. Must include start and end comments.
+
+We need to test iteratively. Let's craft a simple solution: compute path using A* on a coarse grid (e.g., resolution 0.2 m). Use map_clearance to check cell free (clearance >= 0.5?). For path, after getting list of points, simplify as described: greedy line-of-sight with segment_clearance.
+
+Then controller maintains global variables: path_points, current_target_index, replan_block_start_time, last_block_time.
+
+At each call, we have t, pose. Update global if not initialized: compute path.
+
+Compute front target point: look ahead some distance along path (e.g., next waypoint). Use simple: target = path[current_idx]; if distance to target < 0.35, increment idx.
+
+If path invalid (blocked) we need to detect via choose_command info: we can call choose_command with follow command and target, and inspect info['chosen'] and info['reason']; but spec says we should detect if follow candidate unsafe and stop chosen continuously >10s. The base already tracks that via map stop warnings, but we need to trigger replanning when follow blocked >10s. We can implement detection: call choose_command with follow (v_follow,w_follow,target). It returns (v,w,info). If info['chosen'] == 'stop' and info['candidates']['follow']['t_hit_map'] is not None, then we consider blocked. Keep a timer when first blocked. If blocked for >10s, replan with larger clearance (maybe increase margin). For simplicity, we can replan with same parameters; but need to avoid infinite loop. We'll just replan.
+
+Also need to handle moving obstacles: choose_command will handle waiting etc. So we just feed follow command.
+
+Implementation steps:
+
+Globals:
+- _path = [] list of (x,y)
+- _path_idx = 0
+- _replan_needed = False
+- _block_start = None
+
+Define function plan_path(start_xy, goal_xy, clearance=0.5) returning list of points (including start and goal). Use grid resolution 0.2 m. Use A* on cells that have map_clearance >= clearance. Heuristic Euclidean.
+
+After get raw path (list of cell centers), simplify: start from first point, iterate through later points, if segment_clearance(start, candidate) >= clearance, keep candidate as next anchor. Continue.
+
+Check_path to ensure passes.
+
+If fails, maybe reduce clearance? We'll just use 0.5.
+
+Now controller:
+
+if not hasattr(controller, "initialized"): compute initial path = plan_path(pose[:2], GOAL[:2]); set idx=0; set block_start=None.
+
+If path empty: just stop.
+
+Update idx: while idx < len(_path)-1 and distance(pose[:2], _path[idx]) < 0.35: idx+=1
+
+target = _path[idx] (or last point if idx==len-1)
+
+Compute follow command: v_f = min(0.3, 0.5*dist + 0.1); w_f = clamp(1.5*e, -0.4,0.4) as described. But we can let choose_command compute these? The spec says we must compute v_follow, w_follow using the described method. So implement.
+
+If distance to GOAL <=0.5 and yaw error <=0.15: align as described using choose_command.
+
+Otherwise compute follow command.
+
+Then call choose_command(v_f, w_f, target). Get v,w,info.
+
+Detect blocked: if info['chosen']=='stop' and info['candidates']['follow']['t_hit_map'] is not None: (follow unsafe). If block_start is None: set block_start = t else if t - block_start >10: replan path from current pose to goal with higher clearance maybe 0.6, update path and idx=0, block_start=None.
+
+If not blocked: block_start=None.
+
+Return v,w,False unless done condition.
+
+Need helper clamp, wrap.
+
+Add imports: math already imported. Use numpy maybe not needed.
+
+Implement.
+
+Now we need to test.<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\n\n# global state variables (attached to function object)\n_controller_state = {\n    \"path\": [],  # list of (x, y) waypoints including start and goal\n    \"idx\": 0,    # current waypoint index\n    \"block_start\": None,  # time when path following became blocked\n}\n\ndef _wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef _clamp(v, lo, hi):\n    return max(lo, min(hi, v))\n\ndef _heuristic(a, b):\n    return math.hypot(a[0] - b[0], a[1] - b[1])\n\ndef _grid_neighbors(cell, step):\n    x, y = cell\n    # 8-connected grid\n    dirs = [(step, 0), (-step, 0), (0, step), (0, -step),\n            (step, step), (step, -step), (-step, step), (-step, -step)]\n    for dx, dy in dirs:\n        yield (x + dx, y + dy)\n\ndef _plan_path(start_xy, goal_xy, clearance=0.5, step=0.2):\n    \"\"\"A* on a uniform grid. Cells whose center has map_clearance >= clearance are free.\n    Returns a list of (x, y) points from start to goal (including both).\"\"\"\n    # round start/goal to grid\n    sx = round(start_xy[0] / step) * step\n    sy = round(start_xy[1] / step) * step\n    gx = round(goal_xy[0] / step) * step\n    gy = round(goal_xy[1] / step) * step\n    start = (sx, sy)\n    goal = (gx, gy)\n    open_set = []\n    heapq.heappush(open_set, (0 + _heuristic(start, goal), 0, start))\n    came_from = {}\n    g_score = {start: 0}\n    while open_set:\n        _, cur_g, current = heapq.heappop(open_set)\n        if current == goal:\n            # reconstruct\n            path = [goal]\n            while path[-1] != start:\n                path.append(came_from[path[-1]])\n            path.reverse()\n            return path\n        for nb in _grid_neighbors(current, step):\n            # check clearance at neighbor centre\n            if map_clearance(nb[0], nb[1]) < clearance:\n                continue\n            tentative_g = cur_g + _heuristic(current, nb)\n            if nb not in g_score or tentative_g < g_score[nb] - 1e-12:\n                g_score[nb] = tentative_g\n                f = tentative_g + _heuristic(nb, goal)\n                heapq.heappush(open_set, (f, tentative_g, nb))\n                came_from[nb] = current\n    return []  # failure\n\ndef _simplify_path(raw_path, clearance=0.5):\n    \"\"\"Greedy line‑of‑sight simplification using segment_clearance().\"\"\"\n    if not raw_path:\n        return []\n    simplified = [raw_path[0]]\n    anchor = raw_path[0]\n    for pt in raw_path[1:]:\n        if segment_clearance(anchor, pt) >= clearance:\n            # can skip intermediate points, keep pt as new candidate\n            continue\n        # cannot reach pt directly, keep previous point as waypoint\n        prev = simplified[-1]\n        if prev != anchor:\n            anchor = prev\n        else:\n            # first failure, keep the point before pt\n            anchor = pt\n        simplified.append(anchor)\n    # ensure goal is last\n    if simplified[-1] != raw_path[-1]:\n        simplified.append(raw_path[-1])\n    return simplified\n\ndef _ensure_path(start_xy, goal_xy):\n    # try with default clearance, if fails increase a bit\n    clearance = 0.5\n    for _ in range(3):\n        raw = _plan_path(start_xy, goal_xy, clearance=clearance)\n        if not raw:\n            clearance += 0.1\n            continue\n        simple = _simplify_path(raw, clearance=clearance)\n        cp = check_path(simple, margin_m=0.25)\n        if cp[\"first_bad_segment\"] is None and cp[\"min_gap_map\"] >= 0.25:\n            return simple\n        clearance += 0.1\n    return []\n\ndef controller(t, pose, env):\n    \"\"\"Main controller using A* path planning and choose_command for dynamic safety.\n    Returns (v, w, done).\"\"\"\n    # update global state container attached to function\n    global _controller_state\n    _BASE_DBG_STATE[\"t\"] = t\n    _BASE_POSES.append((t, pose[0], pose[1], pose[2]))\n    while _BASE_POSES and t - _BASE_POSES[0][0] > 1.0:\n        _BASE_POSES.pop(0)\n    # initial planning if no path yet\n    if not _controller_state[\"path\"]:\n        start_xy = (pose[0], pose[1])\n        goal_xy = (GOAL[0], GOAL[1])\n        path = _ensure_path(start_xy, goal_xy)\n        if not path:\n            # cannot find a safe path – stay still\n            return 0.0, 0.0, False\n        _controller_state[\"path\"] = path\n        _controller_state[\"idx\"] = 0\n        _controller_state[\"block_start\"] = None\n    path = _controller_state[\"path\"]\n    idx = _controller_state[\"idx\"]\n    # advance waypoint if close\n    while idx < len(path) - 1:\n        if math.hypot(pose[0] - path[idx][0], pose[1] - path[idx][1]) < 0.35:\n            idx += 1\n        else:\n            break\n    _controller_state[\"idx\"] = idx\n    # check goal alignment condition\n    d_goal = math.hypot(GOAL[0] - pose[0], GOAL[1] - pose[1])\n    e_yaw = _wrap_angle(GOAL[2] - pose[2])\n    if d_goal <= 0.5:\n        # alignment phase\n        if abs(e_yaw) > 0.15:\n            v_cmd, w_cmd, _ = choose_command(0.0, _clamp(1.5 * e_yaw, -0.4, 0.4), GOAL[:2])\n            return v_cmd, w_cmd, False\n        # final stop request\n        v_cmd, w_cmd, info = choose_command(0.0, 0.0, GOAL[:2])\n        if v_cmd == 0.0 and w_cmd == 0.0:\n            return 0.0, 0.0, True\n        return v_cmd, w_cmd, False\n    # normal path following\n    target_xy = path[idx]\n    # compute follow command according to spec\n    dx = target_xy[0] - pose[0]\n    dy = target_xy[1] - pose[1]\n    dist = math.hypot(dx, dy)\n    e = _wrap_angle(math.atan2(dy, dx) - pose[2])\n    if abs(e) > 0.35:\n        v_follow = 0.0\n        w_follow = _clamp(1.5 * e, -0.4, 0.4)\n    else:\n        v_follow = min(0.3, 0.5 * dist + 0.1)\n        w_follow = _clamp(1.5 * e, -0.4, 0.4)\n    # ask chooser for safe command\n    v_cmd, w_cmd, info = choose_command(v_follow, w_follow, target_xy)\n    # detect prolonged blockage (follow unsafe and stop chosen)\n    blocked = (info[\"chosen\"] == \"stop\" and info[\"candidates\"][\"follow\"][\"t_hit_map\"] is not None)\n    if blocked:\n        if _controller_state[\"block_start\"] is None:\n            _controller_state[\"block_start\"] = t\n        elif t - _controller_state[\"block_start\"] > 10.0:\n            # re‑plan from current pose with a slightly larger clearance\n            new_path = _ensure_path((pose[0], pose[1]), (GOAL[0], GOAL[1]))\n            if new_path:\n                _controller_state[\"path\"] = new_path\n                _controller_state[\"idx\"] = 0\n            _controller_state[\"block_start\"] = None\n    else:\n        _controller_state[\"block_start\"] = None\n    return v_cmd, w_cmd, False\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

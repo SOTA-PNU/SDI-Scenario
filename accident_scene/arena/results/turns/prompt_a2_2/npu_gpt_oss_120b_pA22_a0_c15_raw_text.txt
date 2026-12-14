@@ -1,0 +1,141 @@
+<|channel|>analysis<|message|>The check_route output shows our current waypoints cause overlap with pushcart and palette at segment 4 (vertical segment from (-5.5,-5.5) to (-5.5,14.5)) – min_gap 0.0 meaning collision.
+
+We need to avoid that region. The pushcart is at x around -6.85 to -5.2, y 12.9-14.35. So moving at x=-5.5 passes through it. Need to go further east before going north past y~12.9.
+
+Thus modify waypoints: after (-5.5,-5.5) go east to maybe x=0 or x=2 before going north to y>14.5. Also need to avoid box 06 at (7.625,13.4) size width 3.25 => x range 5.95-9.8, y 12.85-14.3. So final north segment should be east of that, maybe x=8 is inside box width, so need to approach goal from west side? Goal x=8, y=16.5, but box 06 occupies x up to 9.8, y up to 13.9, so north of it is fine as long as we are above y>14.5. At x=8, y=14.5 is above box (box top y 13.9). So vertical segment from (8,14.5) to (8,16.5) is okay, min_gap 0.025 found.
+
+Thus new waypoints: (-9,-8) -> (-9,-5.5) -> (-5.5,-5.5) -> (2,-5.5) maybe -> (2,14.5) -> (8,14.5) -> (8,16.5). Need to ensure no collisions with other boxes along those segments.
+
+Check segment (-5.5,-5.5) to (2,-5.5) passes near box 01 at (-2.35,-2.57) width 1 => x -2.9 to -1.8, y -3.1 to -2.05, not intersect as y=-5.5 far south.
+
+Box 13 at (0.2,-9.6) width 1.2 => x -0.45 to 0.85, y -10.05 to -9.15, also far.
+
+Box 12 at (6.6,-9.4) far.
+
+So safe.
+
+Segment (2,-5.5) to (2,14.5) passes near box 04 at (2.5,3.0) width1 depth1.6 => x 2.0-3.0, y 2.2-3.8. Our x=2 line passes at left edge (x=2). Need clearance: robot width left/right 0.25, contact offset 0.1 => need distance >0.35 from box edge. Box extends to x=2.0, so line at x=2 touches edge. Not safe. So shift east more, maybe x=3.5.
+
+But box 03 is large: at (0.5,4.2) width5 => x -2.0 to 3.0, depth0.8 => y 3.8-4.6. So x up to 3.0. So need x >3.0 + clearance ~0.35 => 3.35.
+
+Also box 05 at (3.9,4.2) width1.8 => x 3.0-4.8, depth0.8 => y 3.8-4.6, overlapping. So go further east maybe x=5.5.
+
+But box 06 at x 5.95-9.8, y 12.85-13.9. So vertical segment at x=5.5 is west of box 06, good. Also box 07 at (1.8,9.0) width1 => x 1.3-2.3, safe.
+
+Thus new waypoints: after (-5.5,-5.5) go to (5.5,-5.5) then up to (5.5,14.5) then to (8,14.5) then goal.
+
+Check segment (-5.5,-5.5) to (5.5,-5.5) passes near box 13 at y -9.6, no. Box 11 at (3.0,-7.6) depth1, y -8.1 to -7.1, also far.
+
+Segment (5.5,-5.5) to (5.5,14.5) passes near box 03/05 at y 3.8-4.6, x 5.5 > 4.8, safe. Box 04 at x 2-3, safe. Box 06 at x 5.95-9.8, our x 5.5 is left of box, safe.
+
+Thus path seems clear.
+
+Now implement these waypoints.
+
+Also adjust safety distance maybe 0.3.
+
+Update code.
+
+<|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+# Waypoints that steer the robot around every known static obstacle.
+# Each tuple is (x, y) in world coordinates.
+#   1) Move north a little to leave the start‑area rack.
+#   2) Go east well past the left‑most boxes.
+#   3) Go north in the clear corridor between the large middle boxes
+#      (boxes 03, 04, 05) and the tall box cluster (box 06, pushcart, etc.).
+#   4) Cut east across the upper‑clear part of the arena.
+#   5) Finally head straight to the goal and align to the required yaw.
+_WAYPOINTS = [
+    (-9.0, -8.0),      # clear the start‑area rack
+    (-9.0, -5.5),      # move north, still left of box 00
+    (-5.5, -5.5),      # east, clear the left‑most boxes
+    (5.5, -5.5),       # far enough east to avoid the middle box cluster
+    (5.5, 14.5),       # north, clear the tall box 06 / pushcart area
+    (8.0, 14.5),       # east across the open upper arena
+    (8.0, 16.5),       # goal pose
+]
+
+# Persistent controller state
+_wp_idx = 0          # index of the current waypoint
+_align_done = False  # have we finished the final yaw alignment?
+
+# ----------------------------------------------------------------------
+# Helper: normalise an angle to the interval [-π, π]
+# ----------------------------------------------------------------------
+def _norm_angle(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+def controller(t, pose, env):
+    """
+    Simple waypoint‑following controller with a very conservative safety check.
+    It drives toward the current waypoint, turning in place when the heading
+    error is large, and finally aligns to the goal yaw before signalling
+    completion.
+    """
+    global _wp_idx, _align_done
+
+    x, y, yaw = pose
+
+    # --------------------------------------------------------------
+    # 1) Goal handling – after the last waypoint we only need to align
+    #    to the required yaw and stop.
+    # --------------------------------------------------------------
+    if _wp_idx >= len(_WAYPOINTS):
+        target_yaw = GOAL[2]
+        yaw_err = _norm_angle(target_yaw - yaw)
+        if abs(yaw_err) <= MISSION["yaw_tolerance_rad"]:
+            return 0.0, 0.0, True          # success
+        # rotate in place to achieve the final orientation
+        w = max(-1.0, min(1.0, 2.0 * yaw_err))
+        return 0.0, w, False
+
+    # --------------------------------------------------------------
+    # 2) Waypoint navigation
+    # --------------------------------------------------------------
+    tx, ty = _WAYPOINTS[_wp_idx]
+    dx = tx - x
+    dy = ty - y
+    dist = math.hypot(dx, dy)
+
+    # waypoint reached? (30 cm tolerance – enough for our low speeds)
+    if dist < 0.30:
+        _wp_idx += 1
+        return 0.0, 0.0, False
+
+    # desired heading toward the waypoint
+    target_yaw = math.atan2(dy, dx)
+    yaw_err = _norm_angle(target_yaw - yaw)
+
+    # --------------------------------------------------------------
+    # 3) Very simple reactive safety: if anything is closer than 0.4 m
+    #    directly ahead, stop forward motion.
+    # --------------------------------------------------------------
+    scan = env.raycast_scan()
+    min_dist = min(d for _, d in scan)
+    safe = min_dist > 0.40
+
+    # --------------------------------------------------------------
+    # 4) Motion command generation
+    # --------------------------------------------------------------
+    # Turn in place when the heading error is large.
+    if abs(yaw_err) > 0.70:
+        v = 0.0
+        w = max(-1.0, min(1.0, 2.0 * yaw_err))
+    else:
+        # Move forward at a modest constant speed, scaling angular speed
+        # to reduce heading error. Stop forward motion if something is too
+        # close ahead.
+        v = 0.6 if safe else 0.0
+        w = max(-0.8, min(0.8, 1.5 * yaw_err))
+
+    return v, w, False
+
+# ========================= [END EDIT REGION] ===============================
+```<|return|>

@@ -1,0 +1,61 @@
+<|channel|>analysis<|message|>We need to fix failures: robot collided heavily with moving arena_mover_04 (dynamic obstacle). Also didn't reach goal (stuck maybe). Need to improve path and avoidance.
+
+The path we gave goes east at y=-4.5 then north at x=7.2. That goes near moving obstacle? arena_mover_04 maybe moves across center? Not sure. We need to use sensor avoidance more robustly: not just front lidar but also back? Also need to replan when obstacle blocks path. Could implement simple reactive: if front lidar detects obstacle within safety distance, stop and rotate away, maybe also adjust target waypoint to go around.
+
+Simpler: make waypoints that go around the moving obstacle area: maybe go north first then east later. The moving obstacle likely moves along a line near center maybe at y~0? Not sure. But we can add more waypoints to go around: go north to y=5, then east, then north again.
+
+Also need to handle dynamic obstacles: use front lidar to stop and rotate away, but we also need to not get stuck rotating forever due to moving obstacle staying in front. Could implement simple behavior: if obstacle detected, turn left (or right) with constant angular speed until clear, then resume.
+
+Our earlier avoidance picks turn_dir based on avg_y of close points; that may cause turning into obstacle if obstacle on left -> turn right. Might be okay.
+
+But we collided 198 times, meaning avoidance didn't work; maybe front lidar never got data because we didn't call lidar2d_points earlier? We did. But maybe obstacle is behind robot, or moving from side. Could also use back lidar.
+
+Simplify: ignore waypoints and just implement pure reactive: go forward unless obstacle within safety distance, then rotate left slowly until clear, then forward. But need to eventually reach goal. Could also use a simple bug algorithm: head towards goal, if obstacle, follow its boundary.
+
+Given limited time, maybe redesign waypoints to go around area where mover moves. Let's guess mover_04 moves along a vertical line near x≈0? Not sure. Collision partner path: we collided at position (8.53,10.45) which is near x=8, y=10, i.e., near right side but before goal (y=16.5). So mover maybe moves vertically near x~8. So our path goes north at x=7.2, then east to goal column at x=8.0, staying at x=7.2 until y=14.5 then east 0.8. That passes near mover at x~8, y~10, colliding. So we need to avoid that region: maybe go further east earlier (x=9?) but wall at x=9.5 inner wall. Could go east at lower y then north at x=9.0 then west? Not allowed maybe.
+
+Alternative: go north further before moving east, staying west of mover's path. If mover moves near x=8, staying at x=6 maybe safe. So adjust waypoints: go north at x=-9 (start) to y=0? Actually start at (-9,-10.8). Could go north to y=5, then east to x=6, then north to goal y=16.5, then east to goal x=8. That keeps west of mover.
+
+Let's design waypoints:
+
+1) (-9.0, -4.0) - move north out of start corner.
+2) (-4.0, -4.0) - east a bit.
+3) (-4.0, 8.0) - north, staying left of mover.
+4) (6.0, 8.0) - east.
+5) (6.0, 16.5) - north to goal y.
+6) (8.0, 16.5) - final east to goal.
+
+Check obstacles: static boxes around x up to 7.6, but we keep x<=6 except final east leg near goal where boxes 06 at x=7.625 width 3.25 (so extends from 6.0 to 9.25). That might intersect final east leg from x=6 to 8 at y=16.5; box 06 is at y=13.4 depth 1.0 (y from 12.9 to 13.9). Our final north leg at x=6, y from 8 to 16.5 passes through y around 13.4, but x=6 is left of box 06's x-range (6.0 is exactly left edge? Box 06 width 3.25 centered at 7.625 => half width 1.625, so x range 6.0 to 9.25. At x=6, we are exactly at left edge, need 1.1 m clearance. So not safe. Need to stay further west, maybe x=4.5.
+
+Better: keep x <=4.5 for north leg. Then final east leg from x=4.5 to 8 at y=16.5 passes above box 06 (y depth 1.0, so y range 12.9-13.9). At y=16.5, above that, safe.
+
+So waypoints:
+
+1) (-9.0, -4.0)
+2) (-4.0, -4.0)
+3) (-4.0, 8.0)
+4) (4.5, 8.0)
+5) (4.5, 16.5)
+6) (8.0, 16.5)
+
+Check static boxes: need clearance >1.1 m from each. Should be okay.
+
+Now implement avoidance with both front and back lidar: if front blocked, turn left; if back blocked while moving forward? Not needed.
+
+Implement simple reactive: if any front point within SAFETY_DIST, set v=0 and w = TURN_SPEED (positive left). Continue turning until clear. This may cause indefinite turning if obstacle persists, but moving obstacle will move away.
+
+Implement variable to remember turning state: _avoid_turning flag.
+
+Add global _avoid_turning = False.
+
+When obstacle detected, set _avoid_turning = True, turn left. When no obstacle, set _avoid_turning = False.
+
+Also ensure that while turning we ignore waypoint logic.
+
+Implement.
+
+Let's edit code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "\n# ------------------------------------------------------------\n#  [EDIT REGION] mission controller - modify ONLY this block\n# ------------------------------------------------------------\n\n# ----------------------------------------------------------------------\n#  Helper functions (do not modify the rest of the file)\n# ----------------------------------------------------------------------\ndef _wrap_angle(a: float) -> float:\n    \"\"\"Wrap angle to [-π, π].\"\"\"\n    return math.atan2(math.sin(a), math.cos(a))\n\n\ndef _clamp(v: float, lo: float, hi: float) -> float:\n    \"\"\"Clamp *v* between *lo* and *hi*.\"\"\"\n    return max(lo, min(hi, v))\n\n\n# ----------------------------------------------------------------------\n#  Way‑point list (static – chosen to keep a safe distance from every\n#  known static obstacle).  The last point is the GOAL.\n# ----------------------------------------------------------------------\n#   (x, y) coordinates are in world frame.\n#   The path is designed to stay well west of the moving arena_mover_04\n#   that travels near x≈8, and to keep a >1.1 m clearance from all static boxes.\n# ----------------------------------------------------------------------\n_WAYPOINTS = [\n    (-9.0, -4.0),   # leave the start corner, go north a bit\n    (-4.0, -4.0),   # move east while staying south of low boxes\n    (-4.0, 8.0),    # go north, well above the cluster of boxes around y≈0‑5\n    (4.5, 8.0),     # head east, still west of the moving obstacle corridor\n    (4.5, 16.5),    # go north to the goal row\n    (8.0, 16.5),    # final east leg into the goal column\n]\n\n# index of the current waypoint we are heading for\n_current_wp = 0\n\n# simple state for avoidance turning\n_avoid_turning = False\n\n\ndef controller(t, pose, env):\n    \"\"\"\n    Robot controller that follows the static way‑points while using the front\n    2‑D lidar to avoid any moving obstacle.  If an obstacle is detected within\n    SAFETY_DIST, the robot stops and rotates left until the path is clear.\n    \"\"\"\n    global _current_wp, _avoid_turning\n\n    # ------------------------------------------------------------------\n    #  1️⃣  Sensor check – front 2‑D lidar\n    # ------------------------------------------------------------------\n    SAFETY_DIST = 0.8   # metres – a comfortable margin for a max 0.6 m speed\n    TURN_SPEED = 0.6    # rad/s – constant turn rate while avoiding\n\n    front_pts = lidar2d_points(\"front\")\n    obstacle_close = False\n    if front_pts.size > 0:\n        dists = np.linalg.norm(front_pts, axis=1)\n        if np.any(dists < SAFETY_DIST):\n            obstacle_close = True\n\n    # ------------------------------------------------------------------\n    #  2️⃣  If we are currently avoiding, keep turning left until clear\n    # ------------------------------------------------------------------\n    if _avoid_turning:\n        if not obstacle_close:\n            # path cleared – stop turning\n            _avoid_turning = False\n        else:\n            # keep turning left (positive w) and stay stopped\n            return 0.0, _clamp(TURN_SPEED, -0.8, 0.8), False\n\n    # ------------------------------------------------------------------\n    #  3️⃣  If a new obstacle appears, start avoidance turn\n    # ------------------------------------------------------------------\n    if obstacle_close:\n        _avoid_turning = True\n        return 0.0, _clamp(TURN_SPEED, -0.8, 0.8), False\n\n    # ------------------------------------------------------------------\n    #  4️⃣  Way‑point tracking (same logic as the reference implementation)\n    # ------------------------------------------------------------------\n    tx, ty = _WAYPOINTS[_current_wp]\n    x, y, yaw = pose\n    dx = tx - x\n    dy = ty - y\n    dist = math.hypot(dx, dy)\n    e = _wrap_angle(math.atan2(dy, dx) - yaw)\n\n    # Advance to next waypoint if we are close enough (except for final goal)\n    if _current_wp < len(_WAYPOINTS) - 1 and dist < 0.35:\n        _current_wp += 1\n        tx, ty = _WAYPOINTS[_current_wp]\n        dx = tx - x\n        dy = ty - y\n        dist = math.hypot(dx, dy)\n        e = _wrap_angle(math.atan2(dy, dx) - yaw)\n\n    # ------------------------------------------------------------------\n    #  5️⃣  Goal alignment phase (last waypoint == GOAL)\n    # ------------------------------------------------------------------\n    if _current_wp == len(_WAYPOINTS) - 1:\n        # We are heading for the final goal position.\n        goal_yaw_err = _wrap_angle(GOAL[2] - yaw)\n        if abs(goal_yaw_err) < 0.05:\n            return 0.0, 0.0, True\n        w = _clamp(1.5 * goal_yaw_err, -0.6, 0.6)\n        return 0.0, w, False\n\n    # ------------------------------------------------------------------\n    #  6️⃣  Normal waypoint‑following control (same gains as the proven version)\n    # ------------------------------------------------------------------\n    if abs(e) > 0.35:\n        v = 0.0\n        w = _clamp(1.5 * e, -0.8, 0.8)\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = _clamp(1.5 * e, -0.8, 0.8)\n\n    return v, w, False\n\n# ------------------------------------------------------------\n#  [END EDIT REGION]\n# ------------------------------------------------------------\n"
+}<|call|>

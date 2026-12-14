@@ -1,0 +1,104 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-8fdd5ba42bb5d034",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\n# ===========================================================================\\n\\nimport math\\nimport heapq\\nimport numpy as np\\n\\ndef wrap(a):\\n    return math.atan2(math.sin(a), math.cos(a))\\n\\ndef clamp(v, lo, hi):\\n    return max(lo, min(hi, v))\\n\\n# increase clearance a bit for safety\\n_DESIRED_CLEARANCE = 1.2\\n_path_waypoints = None\\n_wp_index = 0\\n\\ndef _simple_corridor():\\n    \\\"\\\"\\\"Three\\u2011segment corridor: up along left side, across top, down to goal.\\n    Returns waypoints if all segments respect the clearance, else [] .\\\"\\\"\\\"\\n    margin = _DESIRED_CLEARANCE\\n    left_x = START[0]\\n    top_y = WALLS[3] - margin  # just inside top wall\\n    pts = [(START[0], START[1]), (left_x, top_y), (GOAL[0], top_y), (GOAL[0], GOAL[1])]\\n    for i in range(len(pts) - 1):\\n        if segment_clearance(pts[i], pts[i + 1]) < _DESIRED_CLEARANCE:\\n            return []\\n    return pts\\n\\ndef _a_star_path():\\n    \\\"\\\"\\\"Fallback A* on a 0.5\\u202fm grid respecting the clearance.\\\"\\\"\\\"\\n    res = 0.5\\n    wx0, wx1, wy0, wy1 = WALLS\\n    margin = _DESIRED_CLEARANCE\\n    x_min = wx0 + margin\\n    x_max = wx1 - margin\\n    y_min = wy0 + margin\\n    y_max = wy1 - margin\\n    nx = int(math.ceil((x_max - x_min) / res)) + 1\\n    ny = int(math.ceil((y_max - y_min) / res)) + 1\\n\\n    def world_to_idx(x, y):\\n        return int(round((x - x_min) / res)), int(round((y - y_min) / res))\\n\\n    def idx_to_world(ix, iy):\\n        return x_min + ix * res, y_min + iy * res\\n\\n    sx, sy = world_to_idx(START[0], START[1])\\n    gx, gy = world_to_idx(GOAL[0], GOAL[1])\\n\\n    clearance = np.full((nx, ny), -1.0, dtype=np.float64)\\n    for ix in range(nx):\\n        for iy in range(ny):\\n            wx, wy = idx_to_world(ix, iy)\\n            clearance[ix, iy] = map_clearance(wx, wy)\\n\\n    def traversable(ix, iy):\\n        if ix < 0 or ix >= nx or iy < 0 or iy >= ny:\\n            return False\\n        return clearance[ix, iy] >= _DESIRED_CLEARANCE\\n\\n    moves = [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]\\n    open_set = []\\n    heapq.heappush(open_set, (0.0, (sx, sy)))\\n    came_from = {}\\n    g_score = {(sx, sy): 0.0}\\n    while open_set:\\n        _, current = heapq.heappop(open_set)\\n        if current == (gx, gy):\\n            path = []\\n            cur = current\\n            while cur != (sx, sy):\\n                path.append(idx_to_world(*cur))\\n                cur = came_from[cur]\\n            path.append((START[0], START[1]))\\n            path.reverse()\\n            path.append((GOAL[0], GOAL[1]))\\n            return path\\n        cx, cy = current\\n        for dx, dy in moves:\\n            nx_i, ny_i = cx + dx, cy + dy\\n            if not traversable(nx_i, ny_i):\\n                continue\\n            p = idx_to_world(cx, cy)\\n            q = idx_to_world(nx_i, ny_i)\\n            if segment_clearance(p, q) < _DESIRED_CLEARANCE:\\n                continue\\n            tentative = g_score[current] + math.hypot(dx * res, dy * res)\\n            neighbor = (nx_i, ny_i)\\n            if tentative < g_score.get(neighbor, float('inf')):\\n                came_from[neighbor] = current\\n                g_score[neighbor] = tentative\\n                hx, hy = idx_to_world(*neighbor)\\n                f = tentative + math.hypot(hx - GOAL[0], hy - GOAL[1])\\n                heapq.heappush(open_set, (f, neighbor))\\n    return []\\n\\ndef controller(t, pose, env):\\n    global _path_waypoints, _wp_index\\n    if _path_waypoints is None:\\n        _path_waypoints = _simple_corridor()\\n        if not _path_waypoints:\\n            _path_waypoints = _a_star_path()\\n        if not _path_waypoints:\\n            print(f\\\"DBG No viable path at t={t:.2f}\\\")\\n            return 0.0, 0.0, True\\n        _wp_index = 1\\n        segs = [segment_clearance(_path_waypoints[i], _path_waypoints[i+1])\\n                for i in range(len(_path_waypoints)-1)]\\n        print(f\\\"DBG Path pts={len(_path_waypoints)} min_seg_clr={min(segs):.2f}\\\")\\n\\n    # ---- sensor fusion (front + back 2D lidar) ----\\n    pts_front = lidar2d_points('front')\\n    pts_back = lidar2d_points('back')\\n    if pts_front.size and pts_back.size:\\n        pts = np.vstack([pts_front, pts_back])\\n    else:\\n        pts = pts_front if pts_front.size else pts_back\\n    if pts.size:\\n        world_pts = to_world(pts, pose)\\n        unmapped = unmapped_points(world_pts, margin=0.2)\\n    else:\\n        unmapped = np.zeros((0,2))\\n    nearest_dist = float('inf')\\n    nearest_angle = 0.0\\n    if unmapped.shape[0]:\\n        vecs = unmapped[:,:2] - np.array([pose[0], pose[1]])\\n        dists = np.linalg.norm(vecs, axis=1)\\n        idx = int(np.argmin(dists))\\n        nearest_dist = dists[idx]\\n        angle_world = math.atan2(vecs[idx,1], vecs[idx,0])\\n        nearest_angle = wrap(angle_world - pose[2])\\n\\n    # ---- goal alignment after final waypoint ----\\n    if _wp_index >= len(_path_waypoints):\\n        e = wrap(GOAL[2] - pose[2])\\n        w = clamp(1.5 * e, -0.6, 0.6)\\n        v = 0.0\\n        done = abs(e) < 0.05\\n        print(f\\\"DBG t={t:.2f} align e={e:.2f} done={done} obs_dist={nearest_dist:.2f}\\\")\\n        return v, w, done\\n\\n    # ---- follow current waypoint ----\\n    tx, ty = _path_waypoints[_wp_index]\\n    dx, dy = tx - pose[0], ty - pose[1]\\n    dist = math.hypot(dx, dy)\\n    # advance when close enough\\n    if dist < 0.35 and _wp_index < len(_path_waypoints)-1:\\n        _wp_index += 1\\n        tx, ty = _path_waypoints[_wp_index]\\n        dx, dy = tx - pose[0], ty - pose[1]\\n        dist = math.hypot(dx, dy)\\n    desired_angle = math.atan2(dy, dx)\\n\\n    # ---- reactive avoidance of moving objects ----\\n    safety_dist = 0.8  # meters\\n    if nearest_dist < safety_dist:\\n        # turn away from obstacle proportionally\\n        turn_dir = -1.0 if nearest_angle > 0 else 1.0  # opposite side\\n        avoid_offset = 0.8 * turn_dir\\n        desired_angle = wrap(desired_angle + avoid_offset)\\n        # reduce speed when very close\\n        speed_factor = max(0.0, nearest_dist / safety_dist)\\n    else:\\n        speed_factor = 1.0\\n\\n    e = wrap(desired_angle - pose[2])\\n    # pursuit law (spec) with speed factor\\n    if abs(e) > 0.35:\\n        v = 0.0\\n        w = clamp(1.5 * e, -0.8, 0.8)\\n    else:\\n        v = min(0.6, 0.5 * dist + 0.1) * speed_factor\\n        w = clamp(1.5 * e, -0.8, 0.8)\\n\\n    print(f\\\"DBG t={t:.2f} wp_idx={_wp_index} dist={dist:.2f} e={e:.2f} obs_dist={nearest_dist:.2f} v={v:.2f} w={w:.2f}\\\")\\n    return v, w, False\\n\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\nimport heapq\nimport numpy as np\n\ndef wrap(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef clamp(v, lo, hi):\n    return max(lo, min(hi, v))\n\n# increase clearance a bit for safety\n_DESIRED_CLEARANCE = 1.2\n_path_waypoints = None\n_wp_index = 0\n\ndef _simple_corridor():\n    \"\"\"Three‑segment corridor: up along left side, across top, down to goal.\n    Returns waypoints if all segments respect the clearance, else [] .\"\"\"\n    margin = _DESIRED_CLEARANCE\n    left_x = START[0]\n    top_y = WALLS[3] - margin  # just inside top wall\n    pts = [(START[0], START[1]), (left_x, top_y), (GOAL[0], top_y), (GOAL[0], GOAL[1])]\n    for i in range(len(pts) - 1):\n        if segment_clearance(pts[i], pts[i + 1]) < _DESIRED_CLEARANCE:\n            return []\n    return pts\n\ndef _a_star_path():\n    \"\"\"Fallback A* on a 0.5 m grid respecting the clearance.\"\"\"\n    res = 0.5\n    wx0, wx1, wy0, wy1 = WALLS\n    margin = _DESIRED_CLEARANCE\n    x_min = wx0 + margin\n    x_max = wx1 - margin\n    y_min = wy0 + margin\n    y_max = wy1 - margin\n    nx = int(math.ceil((x_max - x_min) / res)) + 1\n    ny = int(math.ceil((y_max - y_min) / res)) + 1\n\n    def world_to_idx(x, y):\n        return int(round((x - x_min) / res)), int(round((y - y_min) / res))\n\n    def idx_to_world(ix, iy):\n        return x_min + ix * res, y_min + iy * res\n\n    sx, sy = world_to_idx(START[0], START[1])\n    gx, gy = world_to_idx(GOAL[0], GOAL[1])\n\n    clearance = np.full((nx, ny), -1.0, dtype=np.float64)\n    for ix in range(nx):\n        for iy in range(ny):\n            wx, wy = idx_to_world(ix, iy)\n            clearance[ix, iy] = map_clearance(wx, wy)\n\n    def traversable(ix, iy):\n        if ix < 0 or ix >= nx or iy < 0 or iy >= ny:\n            return False\n        return clearance[ix, iy] >= _DESIRED_CLEARANCE\n\n    moves = [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]\n    open_set = []\n    heapq.heappush(open_set, (0.0, (sx, sy)))\n    came_from = {}\n    g_score = {(sx, sy): 0.0}\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == (gx, gy):\n            path = []\n            cur = current\n            while cur != (sx, sy):\n                path.append(idx_to_world(*cur))\n                cur = came_from[cur]\n            path.append((START[0], START[1]))\n            path.reverse()\n            path.append((GOAL[0], GOAL[1]))\n            return path\n        cx, cy = current\n        for dx, dy in moves:\n            nx_i, ny_i = cx + dx, cy + dy\n            if not traversable(nx_i, ny_i):\n                continue\n            p = idx_to_world(cx, cy)\n            q = idx_to_world(nx_i, ny_i)\n            if segment_clearance(p, q) < _DESIRED_CLEARANCE:\n                continue\n            tentative = g_score[current] + math.hypot(dx * res, dy * res)\n            neighbor = (nx_i, ny_i)\n            if tentative < g_score.get(neighbor, float('inf')):\n                came_from[neighbor] = current\n                g_score[neighbor] = tentative\n                hx, hy = idx_to_world(*neighbor)\n                f = tentative + math.hypot(hx - GOAL[0], hy - GOAL[1])\n                heapq.heappush(open_set, (f, neighbor))\n    return []\n\ndef controller(t, pose, env):\n    global _path_waypoints, _wp_index\n    if _path_waypoints is None:\n        _path_waypoints = _simple_corridor()\n        if not _path_waypoints:\n            _path_waypoints = _a_star_path()\n        if not _path_waypoints:\n            print(f\"DBG No viable path at t={t:.2f}\")\n            return 0.0, 0.0, True\n        _wp_index = 1\n        segs = [segment_clearance(_path_waypoints[i], _path_waypoints[i+1])\n                for i in range(len(_path_waypoints)-1)]\n        print(f\"DBG Path pts={len(_path_waypoints)} min_seg_clr={min(segs):.2f}\")\n\n    # ---- sensor fusion (front + back 2D lidar) ----\n    pts_front = lidar2d_points('front')\n    pts_back = lidar2d_points('back')\n    if pts_front.size and pts_back.size:\n        pts = np.vstack([pts_front, pts_back])\n    else:\n        pts = pts_front if pts_front.size else pts_back\n    if pts.size:\n        world_pts = to_world(pts, pose)\n        unmapped = unmapped_points(world_pts, margin=0.2)\n    else:\n        unmapped = np.zeros((0,2))\n    nearest_dist = float('inf')\n    nearest_angle = 0.0\n    if unmapped.shape[0]:\n        vecs = unmapped[:,:2] - np.array([pose[0], pose[1]])\n        dists = np.linalg.norm(vecs, axis=1)\n        idx = int(np.argmin(dists))\n        nearest_dist = dists[idx]\n        angle_world = math.atan2(vecs[idx,1], vecs[idx,0])\n        nearest_angle = wrap(angle_world - pose[2])\n\n    # ---- goal alignment after final waypoint ----\n    if _wp_index >= len(_path_waypoints):\n        e = wrap(GOAL[2] - pose[2])\n        w = clamp(1.5 * e, -0.6, 0.6)\n        v = 0.0\n        done = abs(e) < 0.05\n        print(f\"DBG t={t:.2f} align e={e:.2f} done={done} obs_dist={nearest_dist:.2f}\")\n        return v, w, done\n\n    # ---- follow current waypoint ----\n    tx, ty = _path_waypoints[_wp_index]\n    dx, dy = tx - pose[0], ty - pose[1]\n    dist = math.hypot(dx, dy)\n    # advance when close enough\n    if dist < 0.35 and _wp_index < len(_path_waypoints)-1:\n        _wp_index += 1\n        tx, ty = _path_waypoints[_wp_index]\n        dx, dy = tx - pose[0], ty - pose[1]\n        dist = math.hypot(dx, dy)\n    desired_angle = math.atan2(dy, dx)\n\n    # ---- reactive avoidance of moving objects ----\n    safety_dist = 0.8  # meters\n    if nearest_dist < safety_dist:\n        # turn away from obstacle proportionally\n        turn_dir = -1.0 if nearest_angle > 0 else 1.0  # opposite side\n        avoid_offset = 0.8 * turn_dir\n        desired_angle = wrap(desired_angle + avoid_offset)\n        # reduce speed when very close\n        speed_factor = max(0.0, nearest_dist / safety_dist)\n    else:\n        speed_factor = 1.0\n\n    e = wrap(desired_angle - pose[2])\n    # pursuit law (spec) with speed factor\n    if abs(e) > 0.35:\n        v = 0.0\n        w = clamp(1.5 * e, -0.8, 0.8)\n    else:\n        v = min(0.6, 0.5 * dist + 0.1) * speed_factor\n        w = clamp(1.5 * e, -0.8, 0.8)\n\n    print(f\"DBG t={t:.2f} wp_idx={_wp_index} dist={dist:.2f} e={e:.2f} obs_dist={nearest_dist:.2f} v={v:.2f} w={w:.2f}\")\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 1,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB511_a0_t2_test01",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=32.159m (tol 0.75), yaw_err=0.000rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": true,
+          "reason": null,
+          "detail": "collision_count=0, partners=[]"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 32.16,
+        "final_dist_m": 32.1589,
+        "final_yaw_err_rad": 0.0,
+        "final_pose": [
+          -8.9992,
+          -10.7987,
+          1.0138
+        ],
+        "collision_count": 0,
+        "collision_partners": [],
+        "first_collision_t": null,
+        "sim_time_s": 1.017,
+        "wall_time_s": 0.8,
+        "frames": 61
+      },
+      "aborted_after_collision": false,
+      "seed": 42,
+      "_wall_s": 24.1
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        0.02,
+        -9.0,
+        -10.8,
+        1.014
+      ]
+    ],
+    "harness_events": [],
+    "controller_output": [
+      "DBG No viable path at t=0.00"
+    ],
+    "wall_s": 24.1
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB511_a0_t2_test01",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 32.1589,
+    "collisions": 0,
+    "partners": [],
+    "first_collision_t": null,
+    "time_to_goal_s": null,
+    "sim_time_s": 1.017,
+    "runtime_error": null,
+    "wall_s": 24.1,
+    "dbg_lines": 1,
+    "test": 1
+  }
+}

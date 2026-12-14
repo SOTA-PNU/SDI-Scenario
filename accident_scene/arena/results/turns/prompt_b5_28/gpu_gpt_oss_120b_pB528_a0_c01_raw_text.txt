@@ -1,0 +1,261 @@
+<|channel|>analysis<|message|>The user wants the first response to call run_isaac_sim with code containing only the EDIT REGION block implementing three functions. We need to produce JSON with code string (the EDIT REGION block) and sim_seconds 200. Must include start/end comments. The block is:
+
+```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+def plan_path(start_xy, goal_xy, clearance_m):
+    # TODO...
+    raise NotImplementedError
+
+def lookahead_target(path, pose):
+    # TODO...
+    raise NotImplementedError
+
+def follow_cmd(pose, target_xy):
+    # TODO...
+    raise NotImplementedError
+
+def controller(t, pose, env): return _base_control_loop(t, pose, env)
+# ========================= [END EDIT REGION] ===============================
+```
+
+We need to replace TODO with implementations. Must be deterministic A* path planning, lookahead target, follow command as described.
+
+We need to implement A* on occupancy grid with 8-connected neighbors, using segment_free to check connections. Also simplify maybe not needed but we can just return raw path. Must call plan_stage appropriately.
+
+Implementation steps for plan_path:
+
+- Call plan_stage("grid")
+- Get occupancy_grid(clearance_m, 0.5)
+- Compute start cell and goal cell via cell_of
+- Ensure they are within bounds and not blocked; also check segment_free from start_xy to its cell center and goal similarly.
+- Use A* (heap) with cost = g + heuristic (Manhattan or Euclidean). Heuristic: Euclidean distance between cell centers.
+- Need to store came_from dict mapping cell to parent cell.
+- For each neighbor (8 dirs): compute neighbor cell indices, check bounds, not blocked, and segment_free between current cell center and neighbor cell center (using clearance_m). Also need to ensure segment_free from start_xy to start cell center? Already done before.
+- After reaching goal cell, reconstruct path as list of world points (centers). Then maybe add start_xy and goal_xy? According to validate_plan, path must have endpoints within 0.5m; we can return path that includes start and goal within 0.5? The base will connect start and goal if gap >0.5? Actually validate_plan will add connectors if start_gap >0.5? It will add start and goal if gaps >0. So we can return path list of cell centers without start/goal. That's fine as long as the endpoints are within 0.5m of actual start/goal. We'll aim to include start and goal points as exact start_xy and goal_xy? But plan_path expects start_xy, goal_xy inputs; returning points list may include them; but validate_plan will add connectors if gaps >0.5. If we include start_xy as first point, that's fine; but must be within 0.5m of actual start (they are same). So we can return list with start_xy, then intermediate cell centers (excluding start if duplicate), then goal_xy. However the path must be finite points; start and goal can be exact.
+
+Simplify: after reconstruct, we have list of cell centers from start cell to goal cell. Replace first point with start_xy, last with goal_xy.
+
+Also need to call plan_stage at each stage: "grid", "search", "simplify", "validate". Simplify maybe not needed; we can just call plan_stage("simplify", input_points=len(raw_path), output_points=len(path)). Then "validate". Actually validation is done by base after we return, but we may still call plan_stage("validate")? The base's plan_stage only records; it's okay to call.
+
+Implementation of lookahead_target:
+
+- Input path: list of (x,y) world points (connected path from validate). Pose: (x,y,yaw).
+- Use base's projection functions? We cannot call internal base functions directly (they are not exported). But we can implement similar logic: find projection onto path, then compute ahead distance.
+
+Simplify: Use same algorithm as _base_loop_forward_target but we can compute ourselves.
+
+Procedure:
+
+- Compute projection onto each segment: find nearest point on segment to robot position. Keep minimal distance; if ties choose smallest arc length (s). Compute s (arc length from start) and fraction.
+
+- Compute total path length (sum of segment lengths). Compute robot's s (arc length to projection point). Compute remaining = total - robot_s.
+
+- If remaining < target_min_ahead (0.3) => return None (so base will fallback). Else compute same_segment_remaining = (1-fraction)*segment_length. ahead = max(0.3, min(2.0, same_segment_remaining)). target_s = robot_s + ahead. Compute point at target_s along path (traverse segments). Return that point.
+
+Need config values: they are in _BASE_LOOP_CFG but not accessible? It's global variable. We can import it. Use _BASE_LOOP_CFG["target_min_ahead_m"], etc.
+
+Implementation:
+
+- Compute total length and also cumulative lengths list.
+
+- Find nearest segment and projection.
+
+Edge cases: if path empty -> return None.
+
+Implementation details: Use math.
+
+follow_cmd:
+
+- Compute dist = hypot(tx - x, ty - y)
+- e = wrap(atan2(ty - y, tx - x) - yaw)
+- wrap using atan2(sin, cos)
+- If abs(e) > 0.35: v = 0 else v = min(0.3, 0.5*dist + 0.1)
+- w = clamp(1.5*e, -0.4, 0.4)
+
+Return (v,w)
+
+Also need to ensure return finite numbers.
+
+Implement helper functions inside.
+
+Now produce code block with start/end comments.
+
+We must ensure imports: math already imported earlier. Use heapq, collections.
+
+Now produce JSON call.
+
+We need to escape newline and quotes. Provide code string exactly as block.
+
+Let's craft code:
+
+```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+def plan_path(start_xy, goal_xy, clearance_m):
+    # A* on occupancy grid with 8‑connected moves, checking segment_free for each edge.
+    import heapq, math
+    # Record stage markers for diagnostics.
+    plan_stage("grid")
+    blocked, origin, res = occupancy_grid(clearance_m, 0.5)
+    # Convert start/goal to cells.
+    sx, sy = cell_of(start_xy, origin, res)
+    gx, gy = cell_of(goal_xy, origin, res)
+    # Verify cells are inside bounds.
+    def in_bounds(ix, iy):
+        return 0 <= ix < blocked.shape[1] and 0 <= iy < blocked.shape[0]
+    if not (in_bounds(sx, sy) and in_bounds(gx, gy)):
+        return None
+    # If start or goal cell is occupied, fail.
+    if blocked[sy, sx] or blocked[gy, gx]:
+        return None
+    # Ensure a clear straight connector from the exact pose to the cell centre.
+    start_center = xy_of((sx, sy), origin, res)
+    goal_center = xy_of((gx, gy), origin, res)
+    if not segment_free(start_xy, start_center, clearance_m):
+        return None
+    if not segment_free(goal_center, goal_xy, clearance_m):
+        return None
+    # A* search.
+    plan_stage("search")
+    start = (sx, sy)
+    goal = (gx, gy)
+    open_set = []
+    heapq.heappush(open_set, (0.0, start))
+    came_from = {}
+    g_score = {start: 0.0}
+    # Pre‑compute neighbour offsets for 8‑connectivity.
+    neigh_offsets = [(-1, -1), (0, -1), (1, -1),
+                     (-1,  0),          (1,  0),
+                     (-1,  1), (0,  1), (1,  1)]
+    while open_set:
+        _, current = heapq.heappop(open_set)
+        if current == goal:
+            break
+        cx, cy = current
+        cur_center = xy_of((cx, cy), origin, res)
+        for dx, dy in neigh_offsets:
+            nx, ny = cx + dx, cy + dy
+            if not in_bounds(nx, ny):
+                continue
+            if blocked[ny, nx]:
+                continue
+            neighbor_center = xy_of((nx, ny), origin, res)
+            # Verify the geometric edge is free.
+            if not segment_free(cur_center, neighbor_center, clearance_m):
+                continue
+            tentative_g = g_score[current] + math.hypot(neighbor_center[0] - cur_center[0],
+                                                        neighbor_center[1] - cur_center[1])
+            neighbor = (nx, ny)
+            if tentative_g < g_score.get(neighbor, math.inf):
+                came_from[neighbor] = current
+                g_score[neighbor] = tentative_g
+                # Heuristic: Euclidean distance to goal centre.
+                goal_center = xy_of(goal, origin, res)
+                h = math.hypot(goal_center[0] - neighbor_center[0],
+                               goal_center[1] - neighbor_center[1])
+                heapq.heappush(open_set, (tentative_g + h, neighbor))
+    else:
+        # No path found.
+        return None
+    # Reconstruct cell centre path.
+    path_cells = []
+    node = goal
+    while node != start:
+        path_cells.append(node)
+        node = came_from[node]
+    path_cells.append(start)
+    path_cells.reverse()
+    raw_path = [xy_of(cell, origin, res) for cell in path_cells]
+    # Replace first and last points with the exact start/goal positions.
+    if raw_path:
+        raw_path[0] = start_xy
+        raw_path[-1] = goal_xy
+    # Simplification step (optional – we keep the raw polyline).
+    plan_stage("simplify", input_points=len(raw_path), output_points=len(raw_path))
+    plan_stage("validate")
+    return raw_path
+
+def lookahead_target(path, pose):
+    # Find the robot projection onto the path and advance 0.3‑2.0 m along the arc.
+    import math
+    if not path or len(path) < 2:
+        return None
+    px, py, pyaw = pose
+    # Helper to compute nearest point on a segment.
+    def segment_projection(p, a, b):
+        ax, ay = a
+        bx, by = b
+        dx, dy = bx - ax, by - ay
+        seg_len2 = dx * dx + dy * dy
+        if seg_len2 == 0:
+            return a, 0.0, 0.0
+        t = ((p[0] - ax) * dx + (p[1] - ay) * dy) / seg_len2
+        t_clamped = max(0.0, min(1.0, t))
+        proj = (ax + t_clamped * dx, ay + t_clamped * dy)
+        return proj, t_clamped, math.sqrt(seg_len2)
+    # Scan all segments to find the closest projection.
+    best = {"dist": math.inf, "s": 0.0, "point": None,
+            "seg_idx": 0, "frac": 0.0, "seg_len": 0.0}
+    total_len = 0.0
+    for i in range(len(path) - 1):
+        a, b = path[i], path[i + 1]
+        proj, frac, seg_len = segment_projection((px, py), a, b)
+        d = math.hypot(proj[0] - px, proj[1] - py)
+        if d < best["dist"] - 1e-12:
+            best.update(dist=d, s=total_len + frac * seg_len,
+                        point=proj, seg_idx=i, frac=frac, seg_len=seg_len)
+        total_len += seg_len
+    # If the remaining path after the projection is less than the minimum ahead distance,
+    # we cannot provide a forward target.
+    cfg = _BASE_LOOP_CFG
+    remaining = total_len - best["s"]
+    if remaining < cfg["target_min_ahead_m"] - 1e-12:
+        return None
+    # Determine how far ahead we can go on the current segment.
+    same_seg_remaining = (1.0 - best["frac"]) * best["seg_len"]
+    ahead = max(cfg["target_min_ahead_m"],
+                min(cfg["target_max_ahead_m"], same_seg_remaining))
+    target_s = best["s"] + ahead
+    # Walk the path to the point at arc length target_s.
+    acc = 0.0
+    for i in range(len(path) - 1):
+        a, b = path[i], path[i + 1]
+        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        if acc + seg_len >= target_s:
+            remain = target_s - acc
+            if seg_len == 0:
+                return a
+            ratio = remain / seg_len
+            return (a[0] + ratio * (b[0] - a[0]),
+                    a[1] + ratio * (b[1] - a[1]))
+        acc += seg_len
+    # If we fall through, return the last path point (goal).
+    return tuple(path[-1])
+
+def follow_cmd(pose, target_xy):
+    # Pure geometric controller as described in the mission spec.
+    import math
+    x, y, yaw = pose
+    tx, ty = target_xy
+    dist = math.hypot(tx - x, ty - y)
+    error = math.atan2(ty - y, tx - x) - yaw
+    error = math.atan2(math.sin(error), math.cos(error))  # wrap to [-π,π]
+    if abs(error) > 0.35:
+        v = 0.0
+    else:
+        v = min(0.3, 0.5 * dist + 0.1)
+    w = max(-0.4, min(0.4, 1.5 * error))
+    return v, w
+
+def controller(t, pose, env): return _base_control_loop(t, pose, env)
+# ========================= [END EDIT REGION] ===============================
+```
+
+Make sure we used plan_stage imported from global.
+
+Now we need to send JSON: {"code":"<block>", "sim_seconds":200}
+
+We must escape newlines and quotes. Provide as JSON object. Use double quotes around code string, and inside code we need to escape backslashes? No backslashes. Use triple quotes? Not needed.
+
+We'll output the JSON as plain text (no markdown).<|end|><|start|>assistant<|channel|>final<|message|>{"code":"# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\ndef plan_path(start_xy, goal_xy, clearance_m):\n    # A* on occupancy grid with 8‑connected moves, checking segment_free for each edge.\n    import heapq, math\n    # Record stage markers for diagnostics.\n    plan_stage(\"grid\")\n    blocked, origin, res = occupancy_grid(clearance_m, 0.5)\n    # Convert start/goal to cells.\n    sx, sy = cell_of(start_xy, origin, res)\n    gx, gy = cell_of(goal_xy, origin, res)\n    # Verify cells are inside bounds.\n    def in_bounds(ix, iy):\n        return 0 <= ix < blocked.shape[1] and 0 <= iy < blocked.shape[0]\n    if not (in_bounds(sx, sy) and in_bounds(gx, gy)):\n        return None\n    # If start or goal cell is occupied, fail.\n    if blocked[sy, sx] or blocked[gy, gx]:\n        return None\n    # Ensure a clear straight connector from the exact pose to the cell centre.\n    start_center = xy_of((sx, sy), origin, res)\n    goal_center = xy_of((gx, gy), origin, res)\n    if not segment_free(start_xy, start_center, clearance_m):\n        return None\n    if not segment_free(goal_center, goal_xy, clearance_m):\n        return None\n    # A* search.\n    plan_stage(\"search\")\n    start = (sx, sy)\n    goal = (gx, gy)\n    open_set = []\n    heapq.heappush(open_set, (0.0, start))\n    came_from = {}\n    g_score = {start: 0.0}\n    # Pre‑compute neighbour offsets for 8‑connectivity.\n    neigh_offsets = [(-1, -1), (0, -1), (1, -1),\n                     (-1,  0),          (1,  0),\n                     (-1,  1), (0,  1), (1,  1)]\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == goal:\n            break\n        cx, cy = current\n        cur_center = xy_of((cx, cy), origin, res)\n        for dx, dy in neigh_offsets:\n            nx, ny = cx + dx, cy + dy\n            if not in_bounds(nx, ny):\n                continue\n            if blocked[ny, nx]:\n                continue\n            neighbor_center = xy_of((nx, ny), origin, res)\n            # Verify the geometric edge is free.\n            if not segment_free(cur_center, neighbor_center, clearance_m):\n                continue\n            tentative_g = g_score[current] + math.hypot(neighbor_center[0] - cur_center[0],\n                                                        neighbor_center[1] - cur_center[1])\n            neighbor = (nx, ny)\n            if tentative_g < g_score.get(neighbor, math.inf):\n                came_from[neighbor] = current\n                g_score[neighbor] = tentative_g\n                # Heuristic: Euclidean distance to goal centre.\n                goal_center = xy_of(goal, origin, res)\n                h = math.hypot(goal_center[0] - neighbor_center[0],\n                               goal_center[1] - neighbor_center[1])\n                heapq.heappush(open_set, (tentative_g + h, neighbor))\n    else:\n        # No path found.\n        return None\n    # Reconstruct cell centre path.\n    path_cells = []\n    node = goal\n    while node != start:\n        path_cells.append(node)\n        node = came_from[node]\n    path_cells.append(start)\n    path_cells.reverse()\n    raw_path = [xy_of(cell, origin, res) for cell in path_cells]\n    # Replace first and last points with the exact start/goal positions.\n    if raw_path:\n        raw_path[0] = start_xy\n        raw_path[-1] = goal_xy\n    # Simplification step (optional – we keep the raw polyline).\n    plan_stage(\"simplify\", input_points=len(raw_path), output_points=len(raw_path))\n    plan_stage(\"validate\")\n    return raw_path\n\ndef lookahead_target(path, pose):\n    # Find the robot projection onto the path and advance 0.3‑2.0 m along the arc.\n    import math\n    if not path or len(path) < 2:\n        return None\n    px, py, pyaw = pose\n    # Helper to compute nearest point on a segment.\n    def segment_projection(p, a, b):\n        ax, ay = a\n        bx, by = b\n        dx, dy = bx - ax, by - ay\n        seg_len2 = dx * dx + dy * dy\n        if seg_len2 == 0:\n            return a, 0.0, 0.0\n        t = ((p[0] - ax) * dx + (p[1] - ay) * dy) / seg_len2\n        t_clamped = max(0.0, min(1.0, t))\n        proj = (ax + t_clamped * dx, ay + t_clamped * dy)\n        return proj, t_clamped, math.sqrt(seg_len2)\n    # Scan all segments to find the closest projection.\n    best = {\"dist\": math.inf, \"s\": 0.0, \"point\": None,\n            \"seg_idx\": 0, \"frac\": 0.0, \"seg_len\": 0.0}\n    total_len = 0.0\n    for i in range(len(path) - 1):\n        a, b = path[i], path[i + 1]\n        proj, frac, seg_len = segment_projection((px, py), a, b)\n        d = math.hypot(proj[0] - px, proj[1] - py)\n        if d < best[\"dist\"] - 1e-12:\n            best.update(dist=d, s=total_len + frac * seg_len,\n                        point=proj, seg_idx=i, frac=frac, seg_len=seg_len)\n        total_len += seg_len\n    cfg = _BASE_LOOP_CFG\n    remaining = total_len - best[\"s\"]\n    if remaining < cfg[\"target_min_ahead_m\"] - 1e-12:\n        return None\n    same_seg_remaining = (1.0 - best[\"frac\"]) * best[\"seg_len\"]\n    ahead = max(cfg[\"target_min_ahead_m\"],\n                min(cfg[\"target_max_ahead_m\"], same_seg_remaining))\n    target_s = best[\"s\"] + ahead\n    # Walk the path to the point at arc length target_s.\n    acc = 0.0\n    for i in range(len(path) - 1):\n        a, b = path[i], path[i + 1]\n        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])\n        if acc + seg_len >= target_s:\n            remain = target_s - acc\n            if seg_len == 0:\n                return a\n            ratio = remain / seg_len\n            return (a[0] + ratio * (b[0] - a[0]),\n                    a[1] + ratio * (b[1] - a[1]))\n        acc += seg_len\n    return tuple(path[-1])\n\ndef follow_cmd(pose, target_xy):\n    # Pure geometric controller as described in the mission spec.\n    import math\n    x, y, yaw = pose\n    tx, ty = target_xy\n    dist = math.hypot(tx - x, ty - y)\n    error = math.atan2(ty - y, tx - x) - yaw\n    error = math.atan2(math.sin(error), math.cos(error))  # wrap to [-π,π]\n    if abs(error) > 0.35:\n        v = 0.0\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n    w = max(-0.4, min(0.4, 1.5 * error))\n    return v, w\n\ndef controller(t, pose, env): return _base_control_loop(t, pose, env)\n# ========================= [END EDIT REGION] ==============================="},"sim_seconds":200}<|return|>

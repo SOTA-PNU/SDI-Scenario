@@ -1,0 +1,54 @@
+<|channel|>analysis<|message|>We need to fix the controller. The robot never moved because waypoint list maybe not reachable due to start at (-9,-10.8). Our first waypoint (-3,-6) is far, but robot didn't go because we are in avoidance? Actually front_dist maybe None initially, but we start avoid=False. The waypoint logic: we compute dist to first waypoint. However we also have avoidance logic that may block forward motion if front_dist < 1.0. At start, there may be obstacles near front? The robot faces yaw ~1.0138 rad (~58 deg). The front lidar is oriented 180°, meaning it's pointing backward? Wait front lidar direction is 180° (π). In code: _LIDAR2D front orientation is (0.026,0.0, math.pi). So its scan points are rotated by π, meaning they point backward relative to robot forward? Actually robot forward is yaw=0? In world, yaw=0 is +x axis. The lidar front is mounted facing backward (maybe sensor orientation). But they already rotate points accordingly, so points are expressed in robot frame with forward being +x. So front lidar gives points ahead.
+
+At start, there are many boxes ahead? The robot is at (-9,-10.8) facing yaw 1.0138 rad (~58 deg). So forward direction is northeast. There may be obstacles directly ahead within 1m? Possibly the box 13 at (0.2,-9.6) is far east. Not near. But maybe forklift or wall. However the robot never progressed; final pose ~(-3.3,-3.68) after 600s, meaning it moved partially but not to goal. Possibly waypoint list not reachable due to avoidance causing turning left only (w=0.6) causing it to spin in place? Wait avoidance triggers left turn (w=0.6). If front_dist < 1.0, it will spin left. At start maybe front_dist is None (no points) leading to not avoid. Then normal waypoint following should move. But we didn't see movement beyond (-3,-3). Let's see path: start (-9,-10.8). Waypoints: (-3,-6) then (-3,2) etc. It got to approx (-3,-3.68) and then stopped? Possibly got stuck at waypoint (-3,2) because front obstacle detection triggered avoidance and then it turned left but never cleared? Actually after reaching near (-3,-6) maybe front obstacles appear (box 00 at -6.96,-6.77) but that's behind. The waypoint (-3,2) is north; there is forklift area at x 1.84~5.44, y -3.43~-0.55 (east). Not in front. Should be fine.
+
+But maybe our avoidance logic uses only front lidar; but there may be obstacles on side that cause front lidar points due to robot orientation turning causing detection of side obstacles as front because lidar rotates 360. The robot may see side obstacles as front and think blocked, causing endless turning left. Also we never reset avoid when obstacle cleared enough steps; but we set avoid_cnt only when front_dist > _FRONT_OBSTACLE_DIST. However if front_dist is None (no points), we treat as clear (since condition front_dist is None or >). That increments avoid_cnt. After 5 steps, we exit avoidance. But still may keep toggling.
+
+But why robot didn't get to goal? Maybe waypoint list is not sufficient: we need to go around many obstacles, but our waypoints may intersect obstacles (boxes). Need to verify path. Starting at (-9,-10.8) to (-3,-6). Straight line passes near box 13 at (0.2,-9.6) far east, no. Box 12 at (6.6,-9.4) far east. So fine. Then to (-3,2) passes through region with box 00 at (-6.96,-6.77) left side, but path x stays -3, y from -6 to 2, passes near box 01 (-2.35,-2.57) width 1 => x range -2.85 to -1.85. Our x = -3, so distance ~0.15 m from box edge, less than required 1.1 m clearance. That's too close, may cause collision (but we have no collision). The robot may have avoided by turning left but not reaching further.
+
+We need to design waypoints that maintain >1.1 m clearance from all boxes and fixed structures. Simpler: we can ignore waypoints and just implement a pure reactive navigation using lidar to go towards goal while avoiding obstacles, maybe using potential fields. That may be easier.
+
+Implement controller that uses vector to goal, compute attractive direction, and if any lidar point within a safety cone (e.g., within 0.8 m and angle within ±30°) then steer away (e.g., set w to turn right). Use simple rule: if obstacle ahead, turn left (or right) until clear. Also ensure we don't get stuck.
+
+We can ignore waypoint list; just head directly to goal.
+
+Implement state: none needed.
+
+Pseudo:
+
+dx = goal_x - x; dy = goal_y - y; goal_angle = atan2(dy,dx); e = wrap(goal_angle - yaw)
+
+front_pts = lidar2d_points("front")
+if front_pts size>0:
+    # compute distances for points within ±30° of forward direction (i.e., angle of point relative robot frame)
+    angles = np.arctan2(front_pts[:,1], front_pts[:,0])
+    dists = np.linalg.norm(front_pts, axis=1)
+    close = (np.abs(angles) < math.radians(30)) & (dists < 0.8)
+    obstacle_ahead = np.any(close)
+else: obstacle_ahead=False
+
+If obstacle_ahead:
+    # turn right (negative w) maybe
+    v = 0.0
+    w = -0.5  # turn right
+else:
+    # follow goal using same logic as earlier
+    if abs(e) > 0.35:
+        v=0.0; w=clamp(1.5*e, -0.8,0.8)
+    else:
+        v=min(0.6,0.5*dist+0.1); w=clamp(1.5*e,-0.8,0.8)
+
+Goal alignment similar: when dist<0.25, rotate to goal yaw and finish.
+
+We must ensure we don't spin forever. Use same alignment.
+
+Let's implement.
+
+Also need to import math already present.
+
+We'll replace the whole block.
+
+Let's test via run_isaac_sim.<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "\ndef controller(t, pose, env):\n    \"\"\"Reactive goal‑directed controller with simple lidar avoidance.\n    Uses the front 2‑D lidar to detect obstacles within a narrow forward cone.\n    If an obstacle is detected, the robot turns right on the spot until the\n    path is clear, then proceeds toward the goal using the verified waypoint‑\n    following law (which works well when the path is free).\n    \"\"\"\n    # ----- constants -----\n    SAFETY_DIST = 0.8          # [m] consider obstacle if closer than this\n    SAFETY_ANGLE = math.radians(30)  # half‑cone angle for front obstacle check\n    # ----- sensor -----\n    front_pts = lidar2d_points(\"front\")  # (N,2) robot‑frame points\n    # Determine if there is an obstacle in the forward cone\n    obstacle_ahead = False\n    if front_pts.size > 0:\n        angles = np.arctan2(front_pts[:, 1], front_pts[:, 0])\n        dists = np.linalg.norm(front_pts, axis=1)\n        close = (np.abs(angles) < SAFETY_ANGLE) & (dists < SAFETY_DIST)\n        obstacle_ahead = np.any(close)\n\n    # ----- goal geometry -----\n    gx, gy, gyaw = GOAL\n    x, y, yaw = pose\n    dx = gx - x\n    dy = gy - y\n    dist = math.hypot(dx, dy)\n    target_angle = math.atan2(dy, dx)\n    e = math.atan2(math.sin(target_angle - yaw), math.cos(target_angle - yaw))\n\n    # ----- goal alignment phase -----\n    if dist < 0.25:\n        # close enough to position – only rotate to final yaw\n        e_yaw = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))\n        w = max(-0.6, min(0.6, 1.5 * e_yaw))\n        v = 0.0\n        if abs(e_yaw) < 0.05:\n            return 0.0, 0.0, True\n        return v, w, False\n\n    # ----- avoidance -----\n    if obstacle_ahead:\n        # simple on‑spot right turn (negative w) to steer away\n        v = 0.0\n        w = -0.6  # turn right at a modest rate\n        return v, w, False\n\n    # ----- regular motion toward waypoint (goal) -----\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.8, min(0.8, 1.5 * e))\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = max(-0.8, min(0.8, 1.5 * e))\n    return v, w, False\n",
+  "sim_seconds": 300
+}<|call|>

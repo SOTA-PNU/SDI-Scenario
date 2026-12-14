@@ -1,0 +1,278 @@
+<|channel|>analysis<|message|>We need to create controller code that computes a path from START to GOAL using map_rects etc, then follow it with choose_command.
+
+We need to handle moving obstacles: if observed_objects returns any, choose_command will handle avoidance. But we need to implement waiting behavior: when moving object is crossing the path, we must wait until it passes, ensuring robot whole body is outside the crossing line. The instruction says: "움직이는 물체가 경로를 가로질러 오가는 곳에서는, 옆으로 비켜 돌아가기보다 그 물체가 지나다니는 길 밖에서 기다렸다가 물체가 지나간 뒤 건너도록 구현". But they also say: "이때도 기다림과 이동의 판단은 아래 choose_command()에 맡기고 별도 대기 분기를 만들지 않습니다." So we just compute target point ahead on path, and let choose_command decide to stop if unsafe. So we just need to ensure that target point is ahead enough that robot can wait off the crossing line. The path planning should produce waypoints that are away from obstacles, but moving objects can cross path anywhere. The waiting behavior will be achieved by choose_command: if moving object predicted to intersect robot body before reaching target, choose_command will likely select stop or slow. So we don't need extra logic.
+
+Thus we need to implement path planning: Use A* on grid? Simpler: Use visibility graph or sample-based. But we can use simple approach: compute straight line, if segment_clearance >= safety margin (maybe 0.5 m), use it; else compute alternative via waypoints around obstacles using A* on a coarse grid.
+
+Given time constraints, implement simple grid A* on discretized map. Use map_clearance to check cell clearance. Use a grid with step maybe 0.5 m. Compute start and goal cells. For each neighbor (8 directions), cost = distance + heuristic. Only allow cells where map_clearance >= required clearance (e.g., 0.6 m). Then after path found, extract points (cell centers). Then simplify path by removing colinear points while ensuring segment_clearance >= required clearance.
+
+We must store global path and current waypoint index.
+
+Also we need to compute follow target: look ahead along path a certain distance (e.g., 1.0 m) from current position. Use function to find point on path at distance ahead.
+
+Implementation details:
+
+Global variables: _PATH = [] list of (x,y). _PATH_INDEX = 0. _LOOKAHEAD_DIST = 1.0.
+
+In controller(t, pose, env):
+
+- Update _BASE_DBG_STATE["t"] = t already done in wrapper.
+
+- Append pose to _BASE_POSES (wrapper does). So inside controller we just compute.
+
+- If path not computed, compute using a*.
+
+Compute clearance needed: robot radius + margin? robot body width 0.5 m approx. Use required clearance = 0.6 m (as earlier they used 0.35 radius). Use segment_clearance >= 0.6.
+
+Implement A*:
+
+Define bounds from WALLS.
+
+grid_res = 0.5
+
+Compute integer coordinates: ix = round((x - min_x)/grid_res). Use min_x = WALLS[0] + margin? Use safe area: we need cells inside walls minus margin.
+
+Define function is_free(x,y): map_clearance(x,y) >= required_clearance.
+
+Neighbors: 8 directions (dx,dy) combos of -1,0,1.
+
+Heuristic: Euclidean distance to goal.
+
+Use heapq.
+
+After path found, convert to world coordinates list.
+
+Simplify: iterate and try to skip intermediate points: for i from 0 to len-2, try to see if segment from points[i] to points[j] (j>i) has segment_clearance >= required_clearance; if so, can skip intermediate. Use simple loop.
+
+Then set _PATH and reset index.
+
+Now compute target point:
+
+- Find nearest point on path to current pose (maybe index). We can maintain index such that robot is near segment between points[i] and points[i+1]. While distance to points[i+1] < 0.35 (pass through radius) advance index.
+
+- Then compute lookahead point: start from current position, accumulate along path segments from index onward until accumulated distance >= LOOKAHEAD_DIST. If not enough, target is final GOAL.
+
+- Compute follow command as per description: compute e, dist, then v_follow, w_follow.
+
+Implementation of follow command:
+
+dist = sqrt((tx - x)^2 + (ty - y)^2)
+
+e = wrap(atan2(ty - y, tx - x) - yaw)
+
+if abs(e) > 0.35: v_f = 0.0; w_f = clamp(1.5*e, -0.4,0.4)
+
+else: v_f = min(0.3, 0.5*dist + 0.1); w_f = clamp(1.5*e, -0.4,0.4)
+
+When at final goal: if dist < 0.25: e_goal = wrap(GOAL[2] - yaw); v_f = 0; w_f = clamp(1.5*e_goal, -0.4,0.4); then call choose_command(v_f,w_f, GOAL[:2]) and if returned v,w both zero and done condition? Actually spec: after aligning, if choose_command returns (0,0) then done=True. So we can call choose_command and if v==0 and w==0 and abs(e_goal)<0.05 maybe we set done True.
+
+Implementation: call choose_command(v_f,w_f, target_xy) where target_xy is the lookahead point (or GOAL). It returns (v,w,info). Then we need to decide done flag: if at final goal and abs(e_goal) < 0.05 and v==0 and w==0: done=True else False.
+
+Also need to print DBG info: maybe print path length, clearance etc at start.
+
+Add DBG prints: on first call (t small) print path info.
+
+Edge Cases: Ensure global variables defined at top of edit region.
+
+Potential performance: segment_clearance called many times in simplification; but only once.
+
+Implement wrap function.
+
+Now we need to produce code block only.
+
+Let's craft code.
+
+<|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+import math
+import heapq
+
+# ---- global state ---------------------------------------------------------
+_PATH = None                # list of (x, y) waypoints from START to GOAL
+_PATH_IDX = 0               # index of the segment we are currently on
+_LOOKAHEAD = 1.0            # meters ahead on the path to aim for
+_MIN_CLEARANCE = 0.6        # required clearance from static map (m)
+
+def _wrap_angle(a):
+    """Wrap angle to [-π, π]."""
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def _grid_a_star(start, goal):
+    """Simple 8‑connected A* on a uniform grid (resolution 0.5 m)."""
+    # bounds (inside walls)
+    wx0, wx1, wy0, wy1 = WALLS
+    res = 0.5
+    # convert world → grid indices
+    def to_idx(p):
+        return (int(round((p[0] - wx0) / res)), int(round((p[1] - wy0) / res)))
+
+    def to_world(ix, iy):
+        return (wx0 + ix * res, wy0 + iy * res)
+
+    s_ix, s_iy = to_idx(start)
+    g_ix, g_iy = to_idx(goal)
+
+    def free(ix, iy):
+        x, y = to_world(ix, iy)
+        # stay inside walls with a tiny margin
+        if not (wx0 + 0.01 <= x <= wx1 - 0.01 and wy0 + 0.01 <= y <= wy1 - 0.01):
+            return False
+        return map_clearance(x, y) >= _MIN_CLEARANCE
+
+    # early exit if start/goal not free (should not happen)
+    if not free(s_ix, s_iy) or not free(g_ix, g_iy):
+        return None
+
+    frontier = [(0.0, (s_ix, s_iy))]
+    came_from = {}
+    cost_sofar = {(s_ix, s_iy): 0.0}
+    while frontier:
+        _, current = heapq.heappop(frontier)
+        if current == (g_ix, g_iy):
+            break
+        cx, cy = current
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx, ny = cx + dx, cy + dy
+                if not free(nx, ny):
+                    continue
+                step = math.hypot(dx, dy) * res
+                new_cost = cost_sofar[current] + step
+                if (nx, ny) not in cost_sofar or new_cost < cost_sofar[(nx, ny)]:
+                    cost_sofar[(nx, ny)] = new_cost
+                    priority = new_cost + math.hypot(g_ix - nx, g_iy - ny) * res
+                    heapq.heappush(frontier, (priority, (nx, ny)))
+                    came_from[(nx, ny)] = current
+
+    # reconstruct
+    if (g_ix, g_iy) not in came_from:
+        return None
+    path = []
+    cur = (g_ix, g_iy)
+    while cur != (s_ix, s_iy):
+        path.append(to_world(*cur))
+        cur = came_from[cur]
+    path.append(to_world(s_ix, s_iy))
+    path.reverse()
+    return path
+
+
+def _simplify_path(path):
+    """Remove unnecessary intermediate points while keeping segment clearance."""
+    if not path:
+        return path
+    simplified = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        # try to jump as far as possible
+        j = len(path) - 1
+        while j > i + 1:
+            if segment_clearance(simplified[-1], path[j]) >= _MIN_CLEARANCE:
+                break
+            j -= 1
+        simplified.append(path[j])
+        i = j
+    return simplified
+
+
+def _init_path():
+    """Compute and store a safe path from START to GOAL."""
+    global _PATH, _PATH_IDX
+    raw = _grid_a_star(START[:2], GOAL[:2])
+    if raw is None:
+        print("DBG path planning failed: no A* solution")
+        _PATH = []
+        return
+    _PATH = _simplify_path(raw)
+    _PATH_IDX = 0
+    # DBG: report basic stats
+    total_len = sum(math.hypot(_PATH[i+1][0] - _PATH[i][0],
+                               _PATH[i+1][1] - _PATH[i][1]) for i in range(len(_PATH)-1))
+    min_seg_clear = min(segment_clearance(_PATH[i], _PATH[i+1]) for i in range(len(_PATH)-1))
+    print(f"DBG path computed: {len(_PATH)} pts, length {total_len:.2f} m, min clearance {min_seg_clear:.2f} m")
+
+
+def _advance_along_path(x, y):
+    """Advance _PATH_IDX past points already passed and return a look‑ahead target."""
+    global _PATH_IDX
+    # move index forward if we are within 0.35 m of the next waypoint
+    while _PATH_IDX < len(_PATH) - 1:
+        nx, ny = _PATH[_PATH_IDX + 1]
+        if math.hypot(nx - x, ny - y) < 0.35:
+            _PATH_IDX += 1
+        else:
+            break
+
+    # accumulate distance to get a point _LOOKAHEAD m ahead
+    acc = 0.0
+    cur_x, cur_y = x, y
+    idx = _PATH_IDX
+    while idx < len(_PATH) - 1:
+        nx, ny = _PATH[idx + 1]
+        seg_len = math.hypot(nx - cur_x, ny - cur_y)
+        if acc + seg_len >= _LOOKAHEAD:
+            ratio = (_LOOKAHEAD - acc) / seg_len if seg_len > 0 else 0.0
+            tx = cur_x + ratio * (nx - cur_x)
+            ty = cur_y + ratio * (ny - cur_y)
+            return (tx, ty)
+        acc += seg_len
+        cur_x, cur_y = nx, ny
+        idx += 1
+    # fallback: final goal
+    return GOAL[:2]
+
+
+def controller(t, pose, env):
+    """Main mission controller."""
+    global _PATH, _PATH_IDX
+
+    # --- path planning (once) ------------------------------------------------
+    if _PATH is None:
+        _init_path()
+        if not _PATH:
+            # no path – stay still
+            return 0.0, 0.0, False
+
+    x, y, yaw = pose
+
+    # --- check for goal completion -------------------------------------------
+    # distance to final goal
+    goal_dx = GOAL[0] - x
+    goal_dy = GOAL[1] - y
+    goal_dist = math.hypot(goal_dx, goal_dy)
+
+    # within final radius -> align to goal yaw
+    if goal_dist < 0.25:
+        e_goal = _wrap_angle(GOAL[2] - yaw)
+        v_f = 0.0
+        w_f = max(-0.4, min(0.4, 1.5 * e_goal))
+        v, w, info = choose_command(v_f, w_f, GOAL[:2])
+        done = (abs(e_goal) < 0.05) and v == 0.0 and w == 0.0
+        return v, w, done
+
+    # --- follow the planned path ---------------------------------------------
+    target_xy = _advance_along_path(x, y)
+
+    # compute pure‑pursuit style follow command
+    dx = target_xy[0] - x
+    dy = target_xy[1] - y
+    dist = math.hypot(dx, dy)
+    e = _wrap_angle(math.atan2(dy, dx) - yaw)
+
+    if abs(e) > 0.35:
+        v_f = 0.0
+        w_f = max(-0.4, min(0.4, 1.5 * e))
+    else:
+        v_f = min(0.3, 0.5 * dist + 0.1)
+        w_f = max(-0.4, min(0.4, 1.5 * e))
+
+    # hand over to the safety‑aware chooser
+    v, w, info = choose_command(v_f, w_f, target_xy)
+    return v, w, False
+# ========================= [END EDIT REGION] ===============================
+```<|return|>

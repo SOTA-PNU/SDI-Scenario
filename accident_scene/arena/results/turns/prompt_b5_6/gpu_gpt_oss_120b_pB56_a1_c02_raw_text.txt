@@ -1,0 +1,35 @@
+<|channel|>analysis<|message|>The result shows path_len 1, meaning path planning failed to find path (only start maybe). The A* didn't find any reachable cells because clearance requirement too high? We set min clearance 1.1 m but robot radius maybe ~0.3? Actually need at least 1.1 m clearance from map objects (as earlier). But maybe grid resolution coarse causing no path. Also we didn't include start cell maybe not meeting clearance. Also we limited bounds and not checking start and goal clearance.
+
+Simplify: Instead of A*, we can use a simple "follow a series of waypoints around obstacles" using a naive approach: go to a high-level waypoint that is far from obstacles: e.g., go to an intermediate point near middle of arena that is clear. Could compute a straight line but if segment clearance < 1.1, we can adjust by adding offset.
+
+Simpler: use a "bug algorithm": try to go straight to goal; if segment clearance insufficient, find a detour point by shifting perpendicular direction until clearance ok.
+
+Implement: while segment_clearance(current, goal) < 1.1, compute a direction vector to goal, then rotate by +90 deg and move some offset (e.g., 1.0 m) to new intermediate point, check clearance to that point, then from there to goal etc. Could produce a small list of waypoints.
+
+Implement algorithm:
+
+- start = current pose (START). goal = GOAL.
+
+- path = [start].
+
+- while not close to goal:
+
+   if segment_clearance(last, goal) >= 1.1: append goal break.
+
+   else: compute direction vector dx,dy. Compute perpendicular unit ( -dy, dx). Try two candidates: last + perp*offset and last - perp*offset (offset=1.0). Choose one with larger clearance to goal (or both). Also ensure candidate itself has clearance >=1.1.
+
+   Append chosen candidate, continue loop with limit iterations to avoid infinite.
+
+Will produce maybe few points.
+
+Implement this simple approach.
+
+Also need to ensure we store path as list of (x,y). Remove start from path? Our controller uses path waypoints; start index 0 may be start point; we will set waypoint_idx = 0 and treat as first target. Might be okay.
+
+Let's modify code accordingly.
+
+Also need to import numpy for calculations.
+
+Let's adjust code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code": "\ndef controller(t, pose, env):\n    \"\"\"Compute a simple clearance‑aware path once, then follow it while avoiding\n    dynamic obstacles detected by the lidar sensors.\n    \"\"\"\n    import math, numpy as np\n    # ---------- path planning (clearance‑aware bug‑like) ----------\n    if not hasattr(controller, \"path\"):\n        start_xy = (START[0], START[1])\n        goal_xy = (GOAL[0], GOAL[1])\n        min_clear = 1.1  # required clearance from static map\n        path = [start_xy]\n        cur = start_xy\n        max_iters = 30\n        for _ in range(max_iters):\n            # if straight segment is safe, finish\n            if segment_clearance(cur, goal_xy) >= min_clear:\n                path.append(goal_xy)\n                break\n            # otherwise pick a detour point perpendicular to the line to goal\n            dx = goal_xy[0] - cur[0]\n            dy = goal_xy[1] - cur[1]\n            length = math.hypot(dx, dy)\n            if length == 0:\n                break\n            # unit perpendicular vectors\n            perp1 = (-dy / length, dx / length)\n            perp2 = (dy / length, -dx / length)\n            offset = 1.0  # meters to shift sideways\n            cand1 = (cur[0] + perp1[0] * offset, cur[1] + perp1[1] * offset)\n            cand2 = (cur[0] + perp2[0] * offset, cur[1] + perp2[1] * offset)\n            # evaluate candidates: need clearance at point and to goal\n            def score(c):\n                if map_clearance(c[0], c[1]) < min_clear:\n                    return -1e9\n                return segment_clearance(c, goal_xy)\n            s1, s2 = score(cand1), score(cand2)\n            # pick the better (larger clearance towards goal)\n            if s1 > s2:\n                nxt = cand1\n            else:\n                nxt = cand2\n            # if both bad, enlarge offset\n            if max(map_clearance(nxt[0], nxt[1]), segment_clearance(cur, nxt)) < min_clear:\n                offset *= 1.5\n                nxt = (cur[0] + perp1[0] * offset, cur[1] + perp1[1] * offset)\n            path.append(nxt)\n            cur = nxt\n        else:\n            # fallback: just go straight (may collide)\n            path.append(goal_xy)\n        controller.path = path\n        controller.waypoint_idx = 0\n        print(\"DBG\", \"path_len\", len(path))\n    # ---------- sensor processing ----------\n    pts_list = []\n    try:\n        f = lidar2d_points(\"front\")\n        b = lidar2d_points(\"back\")\n        if f.size:\n            pts_list.append(f)\n        if b.size:\n            pts_list.append(b)\n    except Exception:\n        pass\n    if pts_list:\n        pts = np.concatenate(pts_list)\n        world_pts = to_world(pts, pose)\n        dyn_pts = unmapped_points(world_pts, margin=0.2)\n    else:\n        dyn_pts = np.zeros((0, 3))\n    # detect close dynamic obstacle in front +/-60deg and within 0.8m\n    obs_close = False\n    turn_dir = 0.0\n    if dyn_pts.shape[0]:\n        # transform to robot frame (2D)\n        rel = np.dot(dyn_pts[:, :2] - np.array(pose[:2]),\n                     np.array([[math.cos(-pose[2]), -math.sin(-pose[2])],\n                               [math.sin(-pose[2]),  math.cos(-pose[2])]]))\n        dists = np.hypot(rel[:, 0], rel[:, 1])\n        angles = np.arctan2(rel[:, 1], rel[:, 0])\n        mask = (dists < 0.8) & (np.abs(angles) < math.radians(60))\n        if mask.any():\n            obs_close = True\n            avg_angle = np.mean(angles[mask])\n            turn_dir = -math.copysign(1.0, avg_angle)  # turn opposite side\n    # ---------- waypoint following ----------\n    path = controller.path\n    idx = controller.waypoint_idx\n    # advance if close to current waypoint\n    while idx < len(path):\n        tx, ty = path[idx]\n        if math.hypot(tx - pose[0], ty - pose[1]) < 0.35:\n            idx += 1\n            continue\n        break\n    controller.waypoint_idx = idx\n    # goal alignment stage\n    if idx >= len(path):\n        e = (GOAL[2] - pose[2] + math.pi) % (2 * math.pi) - math.pi\n        w = max(-0.6, min(0.6, 1.5 * e))\n        v = 0.0\n        done = abs(e) < 0.05\n        print(\"DBG\", t, pose, \"align\", e, v, w, done)\n        return v, w, done\n    # normal navigation to next waypoint\n    tx, ty = path[idx]\n    e = (math.atan2(ty - pose[1], tx - pose[0]) - pose[2] + math.pi) % (2 * math.pi) - math.pi\n    dist = math.hypot(tx - pose[0], ty - pose[1])\n    if abs(e) > 0.35:\n        v_cmd = 0.0\n    else:\n        v_cmd = min(0.6, 0.5 * dist + 0.1)\n    w_cmd = max(-0.8, min(0.8, 1.5 * e))\n    if obs_close:\n        v_cmd = 0.0\n        w_cmd = max(-0.8, min(0.8, 0.8 * turn_dir))\n    print(\"DBG\", t, pose, idx, len(path), \"obs_close\", obs_close, \"cmd\", v_cmd, w_cmd)\n    return v_cmd, w_cmd, False\n", "sim_seconds": 300}<|call|>

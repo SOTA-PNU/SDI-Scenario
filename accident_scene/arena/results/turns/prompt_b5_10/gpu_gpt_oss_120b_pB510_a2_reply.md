@@ -1,0 +1,1 @@
+[No valid solution could be found within the given constraints.]

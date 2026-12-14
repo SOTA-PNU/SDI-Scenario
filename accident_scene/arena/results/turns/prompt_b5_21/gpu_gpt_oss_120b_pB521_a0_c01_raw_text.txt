@@ -1,0 +1,155 @@
+<|channel|>analysis<|message|>We need to implement the controller block with path planning and following, using sensors for dynamic obstacles. This is a complex task. We'll need to implement deterministic A* on a grid, then simplify path, then follow with lookahead and follow_cmd. Also need to incorporate replan logic and handling moving objects via choose_command.
+
+We must ensure no syntax errors. We'll need to use global variables defined above. Use map_clearance, segment_clearance, check_path.
+
+Plan:
+
+- Define grid resolution, say 0.5 m? Need deterministic and not too fine to be fast. Use cell size 0.5 m.
+
+- A* from start pose to goal (center). The start pose may be anywhere, not exactly at grid center; we can map to nearest free cell.
+
+- For each cell, check clearance >= _PLAN_CLEARANCE (center clearance) maybe using map_clearance of cell center. Use segment_clearance between neighbor cells to ensure edge clearance.
+
+- Use 8-connected? Use 4-connected for simplicity.
+
+- Heuristic Euclidean distance.
+
+- After path found (list of cell centers), we need to simplify: start from first point (current pose), iterate through remaining points, keep furthest point that segment_clearance between current anchor and that point >= _PLAN_CLEARANCE (or maybe margin?). Use while loop.
+
+- Then check_path on simplified points. If fails, reduce clearance: reduce _PLAN_CLEARANCE by 0.1 down to 0.5 min. If still fails, give up (return None). Keep _PLAN_FAILED flag.
+
+- Replan: when _REPLAN_PENDING or replan_now triggers.
+
+- In controller: compute goal_mode = distance to goal <= 0.5 (position tolerance? spec says 0.5 m for final approach). Actually they said if d_goal <=0.5 then prioritize goal alignment.
+
+- If goal_mode: compute e_yaw; if |e_yaw| > 0.15 rad: set v=0, w = clamp(1.5*e_yaw, -0.4, 0.4). else v=0, w=0, goal_stop=True.
+
+- Else normal: possibly replan_now if _REPLAN_PENDING or time > _NEXT_PLAN_T? Use _NEXT_PLAN_T to schedule next plan after some delay.
+
+- Set replan_now = _REPLAN_PENDING or t >= _NEXT_PLAN_T.
+
+- After planning, get target = lookahead_target(_PATH, pose). If None, set v,w=0, target=GOAL[:2] and maybe set _REPLAN_PENDING=True to try later.
+
+- follow_cmd: compute v,w based on target.
+
+- Pass v_follow,w_follow,target to choose_command.
+
+- After receiving v,w,info, need to handle if info indicates stop blocked >10s: schedule replan. Use info['chosen']=='stop' and info['candidates']['follow']['t_hit_map'] not None maybe.
+
+Simplify: we can just set if info['chosen']=='stop' and info['candidates']['follow']['t_hit_map'] is not None and t - _BLOCK_SINCE > 10 then set _REPLAN_PENDING=True and increase _PLAN_CLEARANCE (maybe). But spec says increase clearance when stop >10s.
+
+Implement:
+
+```
+if info['chosen']=='stop' and info['candidates']['follow']['t_hit_map'] is not None:
+    if _BLOCK_SINCE is None:
+        _BLOCK_SINCE = t
+    elif t - _BLOCK_SINCE > 10.0:
+        _PLAN_CLEARANCE = min(_PLAN_CLEARANCE+0.2, 1.0)
+        _NEXT_PLAN_T = t + 0.0
+        _REPLAN_PENDING = True
+        _BLOCK_SINCE = None
+else:
+    _BLOCK_SINCE = None
+```
+
+Also handle resetting when not blocked.
+
+Now implement functions.
+
+Need to import heapq, collections already imported.
+
+Implement plan_path:
+
+- Use global _PLAN_POSE (pose at planning start), _PLAN_CLEARANCE.
+
+- Determine grid resolution: maybe 0.5 m.
+
+- Determine bounds: WALLS.
+
+- Compute min_x = WALLS[0] + _PLAN_CLEARANCE, max_x = WALLS[1] - _PLAN_CLEARANCE, similarly y.
+
+- Convert start and goal positions to grid indices: round to nearest multiple of resolution.
+
+- Use A* with priority = g + heuristic.
+
+- For neighbor moves: 8 directions? Use 8 for smoother.
+
+- For each neighbor, compute center point, check map_clearance >= _PLAN_CLEARANCE (center clearance). Also check segment_clearance between current cell center and neighbor center >= _PLAN_CLEARANCE (ensuring edge clearance). Use segment_clearance.
+
+- If goal reached within tolerance (distance <= resolution), break.
+
+- Reconstruct path as list of (x,y) points.
+
+- Return list.
+
+Simplify path:
+
+lookahead_target(path, pose):
+
+- Compute robot position (x,y). Iterate through path points to find the first point whose distance from robot > 0.35? Actually they want target ahead of robot on path, not too close. Use projection onto segments: find the point along path where cumulative distance from robot > 0.5? Use simple: find first point in path that is ahead (distance > 0.2) and also within path direction? Simpler: iterate path points, compute distance from robot, pick first point where distance > 0.2 and also not behind? Could compute dot product with heading.
+
+Simpler: take the first point in path that is farther than 0.2 m from robot. If none, return last point (goal). But spec says not use GOAL directly except last segment.
+
+Implementation: for i, pt in enumerate(path): if math.hypot(pt[0]-x, pt[1]-y) > 0.2: return pt. If none, return path[-1] if path else None.
+
+follow_cmd(pose, target):
+
+- Compute e = wrap(angle to target - yaw). dist = hypot.
+
+- If abs(e) > 0.35 rad: v=0, w=clamp(1.5*e, -0.4,0.4). else v = min(0.3, 0.5*dist+0.1), w = clamp(1.5*e, -0.4,0.4). Return.
+
+Wrap function: use math.atan2(math.sin(a), math.cos(a))
+
+Now controller:
+
+Add debug prints maybe.
+
+Goal check: compute d_goal = hypot(GOAL[0]-x, GOAL[1]-y). If d_goal <= 0.5: goal_mode True.
+
+Goal_stop: if goal_mode and abs(e_yaw) <= 0.15: goal_stop True else False.
+
+Replan logic: If _REPLAN_PENDING or t >= _NEXT_PLAN_T: replan.
+
+When plan_path returns path, if path is not None: set _PATH = path, _PLAN_FAILED=False, _REPLAN_PENDING=False, _NEXT_PLAN_T = t + 5.0? maybe schedule next plan after some time? but we may want to replan if blocked later.
+
+If path is None: set _PLAN_FAILED=True, _REPLAN_PENDING=False, _NEXT_PLAN_T = t + 2.0 (retry later).
+
+Now after path, get target via lookahead_target. If target None: treat as failure.
+
+Set v_follow,w_follow accordingly.
+
+Call choose_command.
+
+After that, handle info for stop block as described.
+
+Set done = goal_stop and v==0 and w==0.
+
+Return v,w,done.
+
+Also need to maintain _LAST_T maybe for timing.
+
+We'll also need to add some debug prints for path planning.
+
+Add print("DBG plan_path ...").
+
+Now implement.
+
+Potential performance: A* on grid with resolution 0.5 over area ~20x30 => 40x60 = 2400 cells, fine.
+
+Implement neighbor offsets: dx = [1, -1, 0, 0, 1,1,-1,-1], dy = [0,0,1,-1,1,-1,1,-1] (including diagonals). Cost = 1 for orthogonal, sqrt(2) for diagonal.
+
+Heuristic = Euclidean distance.
+
+Now code.
+
+Need to ensure imports: math already imported, heapq, collections, deque.
+
+Implement wrap function inside functions.
+
+Now produce code block.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n_PLAN_POSE = None\n_PLAN_CLEARANCE = 1.0  # 탐색 중심 여유(m); 검사 최소 기준은 0.5 m\n_PATH = None\n_REPLAN_PENDING = True\n_PLAN_FAILED = True\n_BLOCK_SINCE = None\n_LAST_T = None\n_NEXT_PLAN_T = 0.0\n\n# helper: angle wrap to [-pi, pi]\ndef _wrap(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\n# helper: clamp\ndef _clamp(v, lo, hi):\n    return max(lo, min(hi, v))\n\ndef plan_path():\n    \"\"\"Deterministic grid A* from _PLAN_POSE to GOAL using current _PLAN_CLEARANCE.\n    Returns list of (x, y) points (including start and goal) or None if failed.\n    \"\"\"\n    global _PLAN_CLEARANCE, _PLAN_FAILED, _PATH, _REPLAN_PENDING, _NEXT_PLAN_T\n    start_pose = _PLAN_POSE\n    if start_pose is None:\n        return None\n    sx, sy, _ = start_pose\n    gx, gy, _ = GOAL\n    # grid resolution (meters)\n    res = 0.5\n    # bounds respecting clearance\n    wx0, wx1, wy0, wy1 = WALLS\n    min_x = wx0 + _PLAN_CLEARANCE\n    max_x = wx1 - _PLAN_CLEARANCE\n    min_y = wy0 + _PLAN_CLEARANCE\n    max_y = wy1 - _PLAN_CLEARANCE\n    # convert to grid indices\n    def to_idx(x, y):\n        ix = int(round((x - min_x) / res))\n        iy = int(round((y - min_y) / res))\n        return ix, iy\n    def to_world(ix, iy):\n        return min_x + ix * res, min_y + iy * res\n    s_ix, s_iy = to_idx(sx, sy)\n    g_ix, g_iy = to_idx(gx, gy)\n    # A*\n    open_set = []\n    heapq.heappush(open_set, (0.0, (s_ix, s_iy)))\n    came_from = {}\n    g_score = { (s_ix, s_iy): 0.0 }\n    # neighbor offsets (8-dir)\n    neigh = [(1,0,1.0), (-1,0,1.0), (0,1,1.0), (0,-1,1.0),\n             (1,1,math.sqrt(2)), (1,-1,math.sqrt(2)), (-1,1,math.sqrt(2)), (-1,-1,math.sqrt(2))]\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == (g_ix, g_iy):\n            # reconstruct\n            path = []\n            cur = current\n            while cur != (s_ix, s_iy):\n                path.append(to_world(*cur))\n                cur = came_from[cur]\n            path.append(to_world(s_ix, s_iy))\n            path.reverse()\n            # simplify straight-line while maintaining clearance\n            simple = []\n            anchor = path[0]\n            simple.append(anchor)\n            i = 1\n            while i < len(path):\n                # try to extend to farthest point that is clear\n                j = len(path) - 1\n                while j > i:\n                    if segment_clearance(anchor, path[j]) >= _PLAN_CLEARANCE:\n                        break\n                    j -= 1\n                # if no farther point clear, take next point\n                if j == i:\n                    nxt = path[i]\n                else:\n                    nxt = path[j]\n                simple.append(nxt)\n                anchor = nxt\n                i = path.index(nxt) + 1\n            # final check with check_path\n            cp = check_path(simple, margin_m=0.25)\n            if cp[\"min_gap_map\"] >= 0.25 and cp[\"first_bad_segment\"] is None:\n                return simple\n            # if fails, will be handled by caller (clearance reduction)\n            return None\n        # expand neighbors\n        cx, cy = current\n        cx_w, cy_w = to_world(cx, cy)\n        # ensure current cell is clear\n        if map_clearance(cx_w, cy_w) < _PLAN_CLEARANCE:\n            continue\n        for dx, dy, cost in neigh:\n            nx, ny = cx + dx, cy + dy\n            # bounds check\n            if nx < 0 or ny < 0:\n                continue\n            nx_w, ny_w = to_world(nx, ny)\n            if nx_w < min_x or nx_w > max_x or ny_w < min_y or ny_w > max_y:\n                continue\n            # clearance check for cell centre\n            if map_clearance(nx_w, ny_w) < _PLAN_CLEARANCE:\n                continue\n            # edge clearance\n            if segment_clearance((cx_w, cy_w), (nx_w, ny_w)) < _PLAN_CLEARANCE:\n                continue\n            tentative_g = g_score[current] + cost\n            neighbor = (nx, ny)\n            if tentative_g < g_score.get(neighbor, math.inf):\n                came_from[neighbor] = current\n                g_score[neighbor] = tentative_g\n                # heuristic Euclidean\n                h = math.hypot(nx_w - gx, ny_w - gy)\n                f = tentative_g + h\n                heapq.heappush(open_set, (f, neighbor))\n    # no path found\n    return None\n\ndef lookahead_target(path, pose):\n    \"\"\"Return the first point on the path that is at least 0.2 m ahead of the robot.\n    If none, return the last point (goal).\"\"\"\n    if not path:\n        return None\n    x, y, yaw = pose\n    # find first point farther than a small threshold\n    for pt in path:\n        if math.hypot(pt[0] - x, pt[1] - y) > 0.2:\n            return pt\n    return path[-1]\n\ndef follow_cmd(pose, target):\n    \"\"\"Pure‑pursuit style command toward target without sensor checks.\n    Returns (v, w).\"\"\"\n    x, y, yaw = pose\n    tx, ty = target\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    e = _wrap(math.atan2(dy, dx) - yaw)\n    if abs(e) > 0.35:\n        v = 0.0\n        w = _clamp(1.5 * e, -0.4, 0.4)\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n        w = _clamp(1.5 * e, -0.4, 0.4)\n    return v, w\n\ndef controller(t, pose, env):\n    global _PLAN_POSE, _PLAN_CLEARANCE, _PATH, _REPLAN_PENDING, _PLAN_FAILED\n    global _BLOCK_SINCE, _LAST_T, _NEXT_PLAN_T\n    _PLAN_POSE = pose\n    x, y, yaw = pose\n    # goal distance & yaw error\n    d_goal = math.hypot(GOAL[0] - x, GOAL[1] - y)\n    e_yaw = _wrap(GOAL[2] - yaw)\n    goal_mode = d_goal <= 0.5\n    goal_stop = False\n    replan_now = False\n    if goal_mode:\n        # alignment before stop\n        if abs(e_yaw) > 0.15:\n            v_follow, w_follow = 0.0, _clamp(1.5 * e_yaw, -0.4, 0.4)\n            target_xy = GOAL[:2]\n        else:\n            v_follow, w_follow = 0.0, 0.0\n            target_xy = GOAL[:2]\n            goal_stop = True\n    else:\n        # decide if we need to (re)plan\n        if _REPLAN_PENDING or t >= _NEXT_PLAN_T:\n            replan_now = True\n        if replan_now:\n            # attempt planning with decreasing clearance if needed\n            saved_clearance = _PLAN_CLEARANCE\n            while _PLAN_CLEARANCE >= 0.5:\n                candidate_path = plan_path()\n                if candidate_path is not None:\n                    _PATH = candidate_path\n                    _PLAN_FAILED = False\n                    _REPLAN_PENDING = False\n                    _NEXT_PLAN_T = t + 5.0  # next plan after some time\n                    break\n                else:\n                    # reduce clearance and retry\n                    _PLAN_CLEARANCE = max(0.5, _PLAN_CLEARANCE - 0.1)\n            else:\n                # all attempts failed\n                _PATH = None\n                _PLAN_FAILED = True\n                _REPLAN_PENDING = False\n                _NEXT_PLAN_T = t + 3.0\n                _PLAN_CLEARANCE = saved_clearance\n        # pick target on path\n        target_xy = None if _PLAN_FAILED else lookahead_target(_PATH, pose)\n        if target_xy is None:\n            # no viable path – stay still and keep trying later\n            v_follow, w_follow = 0.0, 0.0\n            target_xy = GOAL[:2]\n            # schedule a re‑plan attempt soon\n            _REPLAN_PENDING = True\n            _NEXT_PLAN_T = t + 2.0\n        else:\n            v_follow, w_follow = follow_cmd(pose, target_xy)\n    # send through chooser\n    v, w, info = choose_command(v_follow, w_follow, target_xy)\n    # handle prolonged stop due to map blockage\n    if info.get('chosen') == 'stop' and info['candidates']['follow']['t_hit_map'] is not None:\n        if _BLOCK_SINCE is None:\n            _BLOCK_SINCE = t\n        elif t - _BLOCK_SINCE > 10.0:\n            # increase clearance for next planning\n            _PLAN_CLEARANCE = min(1.0, _PLAN_CLEARANCE + 0.2)\n            _REPLAN_PENDING = True\n            _NEXT_PLAN_T = t + 0.0\n            _BLOCK_SINCE = None\n    else:\n        _BLOCK_SINCE = None\n    done = goal_stop and v == 0.0 and w == 0.0\n    return v, w, done\n# ========================= [END EDIT REGION] ==============================="
+}
+<|call|>

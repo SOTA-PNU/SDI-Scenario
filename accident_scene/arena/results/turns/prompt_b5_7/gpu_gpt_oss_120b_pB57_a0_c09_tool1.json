@@ -1,0 +1,104 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-b98d12340d671821",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"def controller(t, pose, env):\\n    \\\"\\\"\\\"Slow pure\\u2011pursuit with higher clearance static path.\\n\\n    - A* grid with clearance >= 1.5\\u202fm (more conservative).\\n    - Forward speed capped at 0.2\\u202fm/s.\\n    - Simple stop\\u2011on\\u2011close\\u2011obstacle using any 2D lidar point within 0.6\\u202fm.\\n    \\\"\\\"\\\"\\n    import heapq\\n    import collections\\n\\n    # ----- persistent state -------------------------------------------------\\n    global _PATH, _WP_IDX, _AVOIDING, _CLEAR_WAIT_START\\n    if '_PATH' not in globals():\\n        _PATH = None\\n        _WP_IDX = 0\\n        _AVOIDING = False\\n        _CLEAR_WAIT_START = None\\n\\n    # ----- static path (once) -----------------------------------------------\\n    def compute_path():\\n        res = 0.2\\n        wx0, wx1, wy0, wy1 = WALLS\\n        nx = int((wx1 - wx0) / res) + 1\\n        ny = int((wy1 - wy0) / res) + 1\\n        def w2i(x, y):\\n            return int(round((x - wx0) / res)), int(round((y - wy0) / res))\\n        def i2w(ix, iy):\\n            return wx0 + ix * res, wy0 + iy * res\\n        # require larger clearance\\n        free = [[False] * ny for _ in range(nx)]\\n        for ix in range(nx):\\n            for iy in range(ny):\\n                x, y = i2w(ix, iy)\\n                if map_clearance(x, y) >= 1.5:\\n                    free[ix][iy] = True\\n        sx, sy = w2i(*START[:2])\\n        gx, gy = w2i(*GOAL[:2])\\n        open_set = [(0.0, (sx, sy))]\\n        came = {}\\n        g = {(sx, sy): 0.0}\\n        moves = [(-1,0,res),(1,0,res),(0,-1,res),(0,1,res),\\n                 (-1,-1,res*1.41421356),(1,-1,res*1.41421356),\\n                 (-1,1,res*1.41421356),(1,1,res*1.41421356)]\\n        while open_set:\\n            _, cur = heapq.heappop(open_set)\\n            if cur == (gx, gy):\\n                break\\n            cx, cy = cur\\n            for dx, dy, cost in moves:\\n                nx_i, ny_i = cx+dx, cy+dy\\n                if not (0 <= nx_i < nx and 0 <= ny_i < ny):\\n                    continue\\n                if not free[nx_i][ny_i]:\\n                    continue\\n                ng = g[cur] + cost\\n                nb = (nx_i, ny_i)\\n                if ng < g.get(nb, 1e9):\\n                    came[nb] = cur\\n                    g[nb] = ng\\n                    hx, hy = i2w(nx_i, ny_i)\\n                    gxw, gyw = i2w(gx, gy)\\n                    f = ng + math.hypot(gxw - hx, gyw - hy)\\n                    heapq.heappush(open_set, (f, nb))\\n        if (gx, gy) not in came:\\n            print(\\\"DBG\\\", \\\"Path not found\\\")\\n            return []\\n        rev = []\\n        cur = (gx, gy)\\n        while cur != (sx, sy):\\n            rev.append(i2w(*cur))\\n            cur = came[cur]\\n        rev.append(i2w(sx, sy))\\n        rev.reverse()\\n        simple = [rev[0]]\\n        for pt in rev[1:]:\\n            if segment_clearance(simple[-1], pt) >= 1.5:\\n                simple.append(pt)\\n        return simple\\n\\n    if _PATH is None:\\n        _PATH = compute_path()\\n        if not _PATH:\\n            return 0.0, 0.0, True\\n        _PATH[-1] = (GOAL[0], GOAL[1])\\n        length = sum(math.hypot(_PATH[i+1][0]-_PATH[i][0], _PATH[i+1][1]-_PATH[i][1])\\n                     for i in range(len(_PATH)-1))\\n        print(\\\"DBG\\\", f\\\"Path computed: {len(_PATH)} wp, length\\u2248{length:.2f} m\\\")\\n\\n    # ----- sensor reading ---------------------------------------------------\\n    pts2d = np.vstack([lidar2d_points('front'), lidar2d_points('back')])\\n    if pts2d.size:\\n        min_dist = float(np.linalg.norm(pts2d, axis=1).min())\\n    else:\\n        min_dist = float('inf')\\n\\n    SAFETY = 0.6\\n    WAIT_CLEAR_TIME = 1.0\\n    if _AVOIDING:\\n        if min_dist >= SAFETY:\\n            if _CLEAR_WAIT_START is None:\\n                _CLEAR_WAIT_START = t\\n            elif t - _CLEAR_WAIT_START >= WAIT_CLEAR_TIME:\\n                _AVOIDING = False\\n                _CLEAR_WAIT_START = None\\n                print(\\\"DBG\\\", f\\\"Avoid cleared at t={t:.2f}s\\\")\\n        else:\\n            _CLEAR_WAIT_START = None\\n        print(\\\"DBG\\\", f\\\"AVOID hold t={t:.2f}s min_dist={min_dist:.2f}\\\")\\n        return 0.0, 0.0, False\\n    else:\\n        if min_dist < SAFETY:\\n            _AVOIDING = True\\n            _CLEAR_WAIT_START = None\\n            print(\\\"DBG\\\", f\\\"Avoid start t={t:.2f}s min_dist={min_dist:.2f}\\\")\\n            return 0.0, 0.0, False\\n\\n    # ----- pure\\u2011pursuit following -------------------------------------------\\n    while _WP_IDX < len(_PATH):\\n        wp = _PATH[_WP_IDX]\\n        d = math.hypot(wp[0]-pose[0], wp[1]-pose[1])\\n        if (_WP_IDX < len(_PATH)-1 and d < 0.35) or (_WP_IDX==len(_PATH)-1 and d < 0.25):\\n            _WP_IDX += 1\\n            continue\\n        break\\n    if _WP_IDX >= len(_PATH):\\n        e_yaw = ((GOAL[2]-pose[2]+math.pi) % (2*math.pi)) - math.pi\\n        w = max(-0.6, min(0.6, 1.5*e_yaw))\\n        v = 0.0\\n        done = abs(e_yaw) < 0.05\\n        print(\\\"DBG\\\", f\\\"ALIGN t={t:.2f}s e={e_yaw:.3f} w={w:.2f} done={done}\\\")\\n        return v, w, done\\n    tx, ty = _PATH[_WP_IDX]\\n    dx, dy = tx-pose[0], ty-pose[1]\\n    dist = math.hypot(dx, dy)\\n    e = ((math.atan2(dy, dx)-pose[2]+math.pi) % (2*math.pi)) - math.pi\\n    v = 0.0 if abs(e)>0.35 else min(0.2, 0.5*dist+0.1)\\n    w = max(-0.8, min(0.8, 1.5*e))\\n    print(\\\"DBG\\\", f\\\"FOLLOW t={t:.2f}s wp={_WP_IDX} d={dist:.2f} e={e:.2f} v={v:.2f} w={w:.2f}\\\")\\n    return v, w, False\"}"
+    }
+  },
+  "arguments": {
+    "code": "def controller(t, pose, env):\n    \"\"\"Slow pure‑pursuit with higher clearance static path.\n\n    - A* grid with clearance >= 1.5 m (more conservative).\n    - Forward speed capped at 0.2 m/s.\n    - Simple stop‑on‑close‑obstacle using any 2D lidar point within 0.6 m.\n    \"\"\"\n    import heapq\n    import collections\n\n    # ----- persistent state -------------------------------------------------\n    global _PATH, _WP_IDX, _AVOIDING, _CLEAR_WAIT_START\n    if '_PATH' not in globals():\n        _PATH = None\n        _WP_IDX = 0\n        _AVOIDING = False\n        _CLEAR_WAIT_START = None\n\n    # ----- static path (once) -----------------------------------------------\n    def compute_path():\n        res = 0.2\n        wx0, wx1, wy0, wy1 = WALLS\n        nx = int((wx1 - wx0) / res) + 1\n        ny = int((wy1 - wy0) / res) + 1\n        def w2i(x, y):\n            return int(round((x - wx0) / res)), int(round((y - wy0) / res))\n        def i2w(ix, iy):\n            return wx0 + ix * res, wy0 + iy * res\n        # require larger clearance\n        free = [[False] * ny for _ in range(nx)]\n        for ix in range(nx):\n            for iy in range(ny):\n                x, y = i2w(ix, iy)\n                if map_clearance(x, y) >= 1.5:\n                    free[ix][iy] = True\n        sx, sy = w2i(*START[:2])\n        gx, gy = w2i(*GOAL[:2])\n        open_set = [(0.0, (sx, sy))]\n        came = {}\n        g = {(sx, sy): 0.0}\n        moves = [(-1,0,res),(1,0,res),(0,-1,res),(0,1,res),\n                 (-1,-1,res*1.41421356),(1,-1,res*1.41421356),\n                 (-1,1,res*1.41421356),(1,1,res*1.41421356)]\n        while open_set:\n            _, cur = heapq.heappop(open_set)\n            if cur == (gx, gy):\n                break\n            cx, cy = cur\n            for dx, dy, cost in moves:\n                nx_i, ny_i = cx+dx, cy+dy\n                if not (0 <= nx_i < nx and 0 <= ny_i < ny):\n                    continue\n                if not free[nx_i][ny_i]:\n                    continue\n                ng = g[cur] + cost\n                nb = (nx_i, ny_i)\n                if ng < g.get(nb, 1e9):\n                    came[nb] = cur\n                    g[nb] = ng\n                    hx, hy = i2w(nx_i, ny_i)\n                    gxw, gyw = i2w(gx, gy)\n                    f = ng + math.hypot(gxw - hx, gyw - hy)\n                    heapq.heappush(open_set, (f, nb))\n        if (gx, gy) not in came:\n            print(\"DBG\", \"Path not found\")\n            return []\n        rev = []\n        cur = (gx, gy)\n        while cur != (sx, sy):\n            rev.append(i2w(*cur))\n            cur = came[cur]\n        rev.append(i2w(sx, sy))\n        rev.reverse()\n        simple = [rev[0]]\n        for pt in rev[1:]:\n            if segment_clearance(simple[-1], pt) >= 1.5:\n                simple.append(pt)\n        return simple\n\n    if _PATH is None:\n        _PATH = compute_path()\n        if not _PATH:\n            return 0.0, 0.0, True\n        _PATH[-1] = (GOAL[0], GOAL[1])\n        length = sum(math.hypot(_PATH[i+1][0]-_PATH[i][0], _PATH[i+1][1]-_PATH[i][1])\n                     for i in range(len(_PATH)-1))\n        print(\"DBG\", f\"Path computed: {len(_PATH)} wp, length≈{length:.2f} m\")\n\n    # ----- sensor reading ---------------------------------------------------\n    pts2d = np.vstack([lidar2d_points('front'), lidar2d_points('back')])\n    if pts2d.size:\n        min_dist = float(np.linalg.norm(pts2d, axis=1).min())\n    else:\n        min_dist = float('inf')\n\n    SAFETY = 0.6\n    WAIT_CLEAR_TIME = 1.0\n    if _AVOIDING:\n        if min_dist >= SAFETY:\n            if _CLEAR_WAIT_START is None:\n                _CLEAR_WAIT_START = t\n            elif t - _CLEAR_WAIT_START >= WAIT_CLEAR_TIME:\n                _AVOIDING = False\n                _CLEAR_WAIT_START = None\n                print(\"DBG\", f\"Avoid cleared at t={t:.2f}s\")\n        else:\n            _CLEAR_WAIT_START = None\n        print(\"DBG\", f\"AVOID hold t={t:.2f}s min_dist={min_dist:.2f}\")\n        return 0.0, 0.0, False\n    else:\n        if min_dist < SAFETY:\n            _AVOIDING = True\n            _CLEAR_WAIT_START = None\n            print(\"DBG\", f\"Avoid start t={t:.2f}s min_dist={min_dist:.2f}\")\n            return 0.0, 0.0, False\n\n    # ----- pure‑pursuit following -------------------------------------------\n    while _WP_IDX < len(_PATH):\n        wp = _PATH[_WP_IDX]\n        d = math.hypot(wp[0]-pose[0], wp[1]-pose[1])\n        if (_WP_IDX < len(_PATH)-1 and d < 0.35) or (_WP_IDX==len(_PATH)-1 and d < 0.25):\n            _WP_IDX += 1\n            continue\n        break\n    if _WP_IDX >= len(_PATH):\n        e_yaw = ((GOAL[2]-pose[2]+math.pi) % (2*math.pi)) - math.pi\n        w = max(-0.6, min(0.6, 1.5*e_yaw))\n        v = 0.0\n        done = abs(e_yaw) < 0.05\n        print(\"DBG\", f\"ALIGN t={t:.2f}s e={e_yaw:.3f} w={w:.2f} done={done}\")\n        return v, w, done\n    tx, ty = _PATH[_WP_IDX]\n    dx, dy = tx-pose[0], ty-pose[1]\n    dist = math.hypot(dx, dy)\n    e = ((math.atan2(dy, dx)-pose[2]+math.pi) % (2*math.pi)) - math.pi\n    v = 0.0 if abs(e)>0.35 else min(0.2, 0.5*dist+0.1)\n    w = max(-0.8, min(0.8, 1.5*e))\n    print(\"DBG\", f\"FOLLOW t={t:.2f}s wp={_WP_IDX} d={dist:.2f} e={e:.2f} v={v:.2f} w={w:.2f}\")\n    return v, w, False"
+  },
+  "result": {
+    "test": 8,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB57_a0_t2_test08",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=32.159m (tol 0.75), yaw_err=0.000rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": true,
+          "reason": null,
+          "detail": "collision_count=0, partners=[]"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 32.16,
+        "final_dist_m": 32.1589,
+        "final_yaw_err_rad": 0.0,
+        "final_pose": [
+          -8.9992,
+          -10.7987,
+          1.0138
+        ],
+        "collision_count": 0,
+        "collision_partners": [],
+        "first_collision_t": null,
+        "sim_time_s": 1.017,
+        "wall_time_s": 0.9,
+        "frames": 61
+      },
+      "aborted_after_collision": false,
+      "seed": 42,
+      "_wall_s": 22.1
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        0.02,
+        -9.0,
+        -10.8,
+        1.014
+      ]
+    ],
+    "harness_events": [],
+    "controller_output": [
+      "DBG Path not found"
+    ],
+    "wall_s": 22.1
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB57_a0_t2_test08",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 32.1589,
+    "collisions": 0,
+    "partners": [],
+    "first_collision_t": null,
+    "time_to_goal_s": null,
+    "sim_time_s": 1.017,
+    "runtime_error": null,
+    "wall_s": 22.1,
+    "dbg_lines": 1,
+    "test": 8
+  }
+}

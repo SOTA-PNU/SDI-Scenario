@@ -1,0 +1,658 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-9a83b7661bbfef22",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\nimport math, heapq\\nfrom collections import deque\\n\\n# Global state\\n_path = None          # list of (x, y) waypoints\\n_wp_idx = 0           # current waypoint index\\n_stop_counter = 0    # consecutive safe steps after obstacle cleared\\n_STOP_REQUIRED = 5   # steps to consider cleared\\n\\ndef wrap_angle(a):\\n    return math.atan2(math.sin(a), math.cos(a))\\n\\ndef compute_path(start, goal, safety=1.0, res=0.3):\\n    wx0, wx1, wy0, wy1 = WALLS\\n    margin = safety\\n    x0 = wx0 + margin\\n    x1 = wx1 - margin\\n    y0 = wy0 + margin\\n    y1 = wy1 - margin\\n    nx = int((x1 - x0) / res) + 1\\n    ny = int((y1 - y0) / res) + 1\\n    def idx_to_world(ix, iy):\\n        return (x0 + ix * res, y0 + iy * res)\\n    sx = int((start[0] - x0) / res)\\n    sy = int((start[1] - y0) / res)\\n    gx = int((goal[0] - x0) / res)\\n    gy = int((goal[1] - y0) / res)\\n    sx = max(0, min(nx-1, sx)); sy = max(0, min(ny-1, sy))\\n    gx = max(0, min(nx-1, gx)); gy = max(0, min(ny-1, gy))\\n    start_idx = (sx, sy)\\n    goal_idx = (gx, gy)\\n    open_set = []\\n    heapq.heappush(open_set, (0.0, start_idx))\\n    came_from = {}\\n    g_score = {start_idx: 0.0}\\n    def heuristic(ix, iy):\\n        wx, wy = idx_to_world(ix, iy)\\n        return math.hypot(wx - goal[0], wy - goal[1])\\n    while open_set:\\n        _, current = heapq.heappop(open_set)\\n        if current == goal_idx:\\n            path = []\\n            cur = current\\n            while cur != start_idx:\\n                path.append(idx_to_world(*cur))\\n                cur = came_from[cur]\\n            path.append(start)\\n            path.reverse()\\n            return path\\n        cx, cy = current\\n        for dx in (-1, 0, 1):\\n            for dy in (-1, 0, 1):\\n                if dx == 0 and dy == 0:\\n                    continue\\n                nx_i = cx + dx\\n                ny_i = cy + dy\\n                if not (0 <= nx_i < nx and 0 <= ny_i < ny):\\n                    continue\\n                p1 = idx_to_world(cx, cy)\\n                p2 = idx_to_world(nx_i, ny_i)\\n                if segment_clearance(p1, p2) < safety:\\n                    continue\\n                tentative_g = g_score[current] + math.hypot(p2[0]-p1[0], p2[1]-p1[1])\\n                neighbor = (nx_i, ny_i)\\n                if tentative_g < g_score.get(neighbor, 1e9):\\n                    came_from[neighbor] = current\\n                    g_score[neighbor] = tentative_g\\n                    f = tentative_g + heuristic(nx_i, ny_i)\\n                    heapq.heappush(open_set, (f, neighbor))\\n    return None\\n\\ndef controller(t, pose, env):\\n    global _path, _wp_idx, _stop_counter\\n    x, y, yaw = pose\\n    # Initialise path once\\n    if _path is None:\\n        _path = compute_path((START[0], START[1]), (GOAL[0], GOAL[1]), safety=1.0, res=0.3)\\n        if _path is None:\\n            print(\\\"DBG\\\", \\\"[0] Path planning failed\\\")\\n            return 0.0, 0.0, False\\n        _wp_idx = 1\\n        print(\\\"DBG\\\", f\\\"[0] Planned {len(_path)} waypoints\\\")\\n    # Gather points from 2D lidar\\n    front = lidar2d_points(\\\"front\\\")\\n    back = lidar2d_points(\\\"back\\\")\\n    if front.size and back.size:\\n        pts2d = np.vstack((front, back))\\n    elif front.size:\\n        pts2d = front\\n    elif back.size:\\n        pts2d = back\\n    else:\\n        pts2d = np.zeros((0, 2))\\n    # Gather points from 3D lidar (filter to heights where moving objects appear)\\n    pts3d_raw = lidar3d_points()\\n    if pts3d_raw.shape[0]:\\n        # keep points above 0.2 m (above floor) and below 2.0 m (typical moving objects)\\n        mask = (pts3d_raw[:,2] > 0.2) & (pts3d_raw[:,2] < 2.0)\\n        pts3d = pts3d_raw[mask][:, :2]  # keep x,y only\\n    else:\\n        pts3d = np.zeros((0, 2))\\n    # Combine all sensor points\\n    if pts2d.shape[0] and pts3d.shape[0]:\\n        pts = np.vstack((pts2d, pts3d))\\n    elif pts2d.shape[0]:\\n        pts = pts2d\\n    elif pts3d.shape[0]:\\n        pts = pts3d\\n    else:\\n        pts = np.zeros((0, 2))\\n    # Transform to world and keep only points not belonging to static map\\n    moving_pts = np.zeros((0, 2))\\n    if pts.shape[0]:\\n        world_pts = to_world(pts, pose)\\n        moving_pts = unmapped_points(world_pts, margin=0.05)\\n    # Determine nearest moving obstacle distance\\n    danger_radius = 1.2\\n    if moving_pts.shape[0]:\\n        dists = np.hypot(moving_pts[:,0] - x, moving_pts[:,1] - y)\\n        min_dist = dists.min()\\n    else:\\n        min_dist = 1e9\\n    # Obstacle handling: stop until clear for several cycles\\n    if min_dist < danger_radius:\\n        _stop_counter = 0\\n        print(\\\"DBG\\\", f\\\"[t{t:.2f}] stop, dyn obs {min_dist:.2f}m\\\")\\n        return 0.0, 0.0, False\\n    else:\\n        _stop_counter += 1\\n    if _stop_counter < _STOP_REQUIRED:\\n        print(\\\"DBG\\\", f\\\"[t{t:.2f}] waiting clearance {_stop_counter}/{_STOP_REQUIRED}\\\")\\n        return 0.0, 0.0, False\\n    # Normal path following\\n    if _wp_idx >= len(_path):\\n        # final alignment\\n        e = wrap_angle(GOAL[2] - yaw)\\n        if abs(e) < 0.05:\\n            print(\\\"DBG\\\", f\\\"[t{t:.2f}] goal aligned, done\\\")\\n            return 0.0, 0.0, True\\n        w = max(-0.6, min(0.6, 1.5 * e))\\n        print(\\\"DBG\\\", f\\\"[t{t:.2f}] aligning e:{e:.2f} w:{w:.2f}\\\")\\n        return 0.0, w, False\\n    tx, ty = _path[_wp_idx]\\n    dx, dy = tx - x, ty - y\\n    dist = math.hypot(dx, dy)\\n    e = wrap_angle(math.atan2(dy, dx) - yaw)\\n    if dist < 0.35 and _wp_idx < len(_path) - 1:\\n        _wp_idx += 1\\n        tx, ty = _path[_wp_idx]\\n        dx, dy = tx - x, ty - y\\n        dist = math.hypot(dx, dy)\\n        e = wrap_angle(math.atan2(dy, dx) - yaw)\\n    if abs(e) > 0.35:\\n        v = 0.0\\n        w = max(-0.8, min(0.8, 1.5 * e))\\n    else:\\n        v = min(0.6, 0.5 * dist + 0.1)\\n        w = max(-0.8, min(0.8, 1.5 * e))\\n    print(\\\"DBG\\\", f\\\"[t{t:.2f}] wp:{_wp_idx}/{len(_path)-1} d:{dist:.2f} e:{e:.2f} v:{v:.2f} w:{w:.2f}\\\")\\n    return v, w, False\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\nimport math, heapq\nfrom collections import deque\n\n# Global state\n_path = None          # list of (x, y) waypoints\n_wp_idx = 0           # current waypoint index\n_stop_counter = 0    # consecutive safe steps after obstacle cleared\n_STOP_REQUIRED = 5   # steps to consider cleared\n\ndef wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef compute_path(start, goal, safety=1.0, res=0.3):\n    wx0, wx1, wy0, wy1 = WALLS\n    margin = safety\n    x0 = wx0 + margin\n    x1 = wx1 - margin\n    y0 = wy0 + margin\n    y1 = wy1 - margin\n    nx = int((x1 - x0) / res) + 1\n    ny = int((y1 - y0) / res) + 1\n    def idx_to_world(ix, iy):\n        return (x0 + ix * res, y0 + iy * res)\n    sx = int((start[0] - x0) / res)\n    sy = int((start[1] - y0) / res)\n    gx = int((goal[0] - x0) / res)\n    gy = int((goal[1] - y0) / res)\n    sx = max(0, min(nx-1, sx)); sy = max(0, min(ny-1, sy))\n    gx = max(0, min(nx-1, gx)); gy = max(0, min(ny-1, gy))\n    start_idx = (sx, sy)\n    goal_idx = (gx, gy)\n    open_set = []\n    heapq.heappush(open_set, (0.0, start_idx))\n    came_from = {}\n    g_score = {start_idx: 0.0}\n    def heuristic(ix, iy):\n        wx, wy = idx_to_world(ix, iy)\n        return math.hypot(wx - goal[0], wy - goal[1])\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == goal_idx:\n            path = []\n            cur = current\n            while cur != start_idx:\n                path.append(idx_to_world(*cur))\n                cur = came_from[cur]\n            path.append(start)\n            path.reverse()\n            return path\n        cx, cy = current\n        for dx in (-1, 0, 1):\n            for dy in (-1, 0, 1):\n                if dx == 0 and dy == 0:\n                    continue\n                nx_i = cx + dx\n                ny_i = cy + dy\n                if not (0 <= nx_i < nx and 0 <= ny_i < ny):\n                    continue\n                p1 = idx_to_world(cx, cy)\n                p2 = idx_to_world(nx_i, ny_i)\n                if segment_clearance(p1, p2) < safety:\n                    continue\n                tentative_g = g_score[current] + math.hypot(p2[0]-p1[0], p2[1]-p1[1])\n                neighbor = (nx_i, ny_i)\n                if tentative_g < g_score.get(neighbor, 1e9):\n                    came_from[neighbor] = current\n                    g_score[neighbor] = tentative_g\n                    f = tentative_g + heuristic(nx_i, ny_i)\n                    heapq.heappush(open_set, (f, neighbor))\n    return None\n\ndef controller(t, pose, env):\n    global _path, _wp_idx, _stop_counter\n    x, y, yaw = pose\n    # Initialise path once\n    if _path is None:\n        _path = compute_path((START[0], START[1]), (GOAL[0], GOAL[1]), safety=1.0, res=0.3)\n        if _path is None:\n            print(\"DBG\", \"[0] Path planning failed\")\n            return 0.0, 0.0, False\n        _wp_idx = 1\n        print(\"DBG\", f\"[0] Planned {len(_path)} waypoints\")\n    # Gather points from 2D lidar\n    front = lidar2d_points(\"front\")\n    back = lidar2d_points(\"back\")\n    if front.size and back.size:\n        pts2d = np.vstack((front, back))\n    elif front.size:\n        pts2d = front\n    elif back.size:\n        pts2d = back\n    else:\n        pts2d = np.zeros((0, 2))\n    # Gather points from 3D lidar (filter to heights where moving objects appear)\n    pts3d_raw = lidar3d_points()\n    if pts3d_raw.shape[0]:\n        # keep points above 0.2 m (above floor) and below 2.0 m (typical moving objects)\n        mask = (pts3d_raw[:,2] > 0.2) & (pts3d_raw[:,2] < 2.0)\n        pts3d = pts3d_raw[mask][:, :2]  # keep x,y only\n    else:\n        pts3d = np.zeros((0, 2))\n    # Combine all sensor points\n    if pts2d.shape[0] and pts3d.shape[0]:\n        pts = np.vstack((pts2d, pts3d))\n    elif pts2d.shape[0]:\n        pts = pts2d\n    elif pts3d.shape[0]:\n        pts = pts3d\n    else:\n        pts = np.zeros((0, 2))\n    # Transform to world and keep only points not belonging to static map\n    moving_pts = np.zeros((0, 2))\n    if pts.shape[0]:\n        world_pts = to_world(pts, pose)\n        moving_pts = unmapped_points(world_pts, margin=0.05)\n    # Determine nearest moving obstacle distance\n    danger_radius = 1.2\n    if moving_pts.shape[0]:\n        dists = np.hypot(moving_pts[:,0] - x, moving_pts[:,1] - y)\n        min_dist = dists.min()\n    else:\n        min_dist = 1e9\n    # Obstacle handling: stop until clear for several cycles\n    if min_dist < danger_radius:\n        _stop_counter = 0\n        print(\"DBG\", f\"[t{t:.2f}] stop, dyn obs {min_dist:.2f}m\")\n        return 0.0, 0.0, False\n    else:\n        _stop_counter += 1\n    if _stop_counter < _STOP_REQUIRED:\n        print(\"DBG\", f\"[t{t:.2f}] waiting clearance {_stop_counter}/{_STOP_REQUIRED}\")\n        return 0.0, 0.0, False\n    # Normal path following\n    if _wp_idx >= len(_path):\n        # final alignment\n        e = wrap_angle(GOAL[2] - yaw)\n        if abs(e) < 0.05:\n            print(\"DBG\", f\"[t{t:.2f}] goal aligned, done\")\n            return 0.0, 0.0, True\n        w = max(-0.6, min(0.6, 1.5 * e))\n        print(\"DBG\", f\"[t{t:.2f}] aligning e:{e:.2f} w:{w:.2f}\")\n        return 0.0, w, False\n    tx, ty = _path[_wp_idx]\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    e = wrap_angle(math.atan2(dy, dx) - yaw)\n    if dist < 0.35 and _wp_idx < len(_path) - 1:\n        _wp_idx += 1\n        tx, ty = _path[_wp_idx]\n        dx, dy = tx - x, ty - y\n        dist = math.hypot(dx, dy)\n        e = wrap_angle(math.atan2(dy, dx) - yaw)\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.8, min(0.8, 1.5 * e))\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = max(-0.8, min(0.8, 1.5 * e))\n    print(\"DBG\", f\"[t{t:.2f}] wp:{_wp_idx}/{len(_path)-1} d:{dist:.2f} e:{e:.2f} v:{v:.2f} w:{w:.2f}\")\n    return v, w, False\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 4,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB59_a2_t1_test04",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=28.844m (tol 0.75), yaw_err=0.461rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": false,
+          "reason": "collision",
+          "detail": "collision_count=187, partners=['/World/arena_mover_00']"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 28.8453,
+        "final_dist_m": 28.8445,
+        "final_yaw_err_rad": 0.4613,
+        "final_pose": [
+          -7.1957,
+          -8.0173,
+          0.5525
+        ],
+        "collision_count": 187,
+        "collision_partners": [
+          "/World/arena_mover_00"
+        ],
+        "first_collision_t": 226.267,
+        "sim_time_s": 232.267,
+        "wall_time_s": 276.7,
+        "frames": 13936
+      },
+      "aborted_after_collision": true,
+      "seed": 42,
+      "_wall_s": 298.4
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        2.9,
+        -8.403,
+        -10.557,
+        0.144
+      ],
+      [
+        5.8,
+        -8.287,
+        -10.532,
+        0.265
+      ],
+      [
+        8.7,
+        -7.853,
+        -10.301,
+        0.66
+      ],
+      [
+        11.6,
+        -7.655,
+        -10.127,
+        0.755
+      ],
+      [
+        14.5,
+        -7.653,
+        -10.125,
+        0.756
+      ],
+      [
+        17.4,
+        -7.651,
+        -10.123,
+        0.756
+      ],
+      [
+        20.3,
+        -7.648,
+        -10.12,
+        0.756
+      ],
+      [
+        23.2,
+        -7.62,
+        -10.094,
+        0.765
+      ],
+      [
+        26.1,
+        -7.618,
+        -10.092,
+        0.766
+      ],
+      [
+        29.0,
+        -7.616,
+        -10.09,
+        0.767
+      ],
+      [
+        31.9,
+        -7.614,
+        -10.088,
+        0.767
+      ],
+      [
+        34.8,
+        -7.61,
+        -10.084,
+        0.769
+      ],
+      [
+        37.7,
+        -7.608,
+        -10.082,
+        0.77
+      ],
+      [
+        40.6,
+        -7.606,
+        -10.08,
+        0.771
+      ],
+      [
+        43.5,
+        -7.604,
+        -10.078,
+        0.771
+      ],
+      [
+        46.4,
+        -7.601,
+        -10.075,
+        0.772
+      ],
+      [
+        49.3,
+        -7.599,
+        -10.073,
+        0.772
+      ],
+      [
+        52.2,
+        -7.597,
+        -10.071,
+        0.773
+      ],
+      [
+        55.1,
+        -7.595,
+        -10.069,
+        0.774
+      ],
+      [
+        58.0,
+        -7.593,
+        -10.067,
+        0.774
+      ],
+      [
+        60.9,
+        -7.59,
+        -10.065,
+        0.775
+      ],
+      [
+        63.8,
+        -7.588,
+        -10.063,
+        0.776
+      ],
+      [
+        66.7,
+        -7.586,
+        -10.061,
+        0.776
+      ],
+      [
+        69.6,
+        -7.584,
+        -10.059,
+        0.777
+      ],
+      [
+        72.5,
+        -7.582,
+        -10.057,
+        0.777
+      ],
+      [
+        75.4,
+        -7.58,
+        -10.055,
+        0.778
+      ],
+      [
+        78.3,
+        -7.578,
+        -10.052,
+        0.779
+      ],
+      [
+        81.2,
+        -7.575,
+        -10.05,
+        0.78
+      ],
+      [
+        84.1,
+        -7.573,
+        -10.048,
+        0.78
+      ],
+      [
+        87.0,
+        -7.571,
+        -10.046,
+        0.781
+      ],
+      [
+        89.9,
+        -7.569,
+        -10.044,
+        0.782
+      ],
+      [
+        92.8,
+        -7.567,
+        -10.042,
+        0.782
+      ],
+      [
+        95.7,
+        -7.565,
+        -10.04,
+        0.783
+      ],
+      [
+        98.6,
+        -7.563,
+        -10.038,
+        0.784
+      ],
+      [
+        101.5,
+        -7.56,
+        -10.036,
+        0.784
+      ],
+      [
+        104.4,
+        -7.562,
+        -10.037,
+        0.761
+      ],
+      [
+        107.3,
+        -7.56,
+        -10.035,
+        0.76
+      ],
+      [
+        110.2,
+        -7.557,
+        -10.033,
+        0.759
+      ],
+      [
+        113.1,
+        -7.555,
+        -10.031,
+        0.757
+      ],
+      [
+        116.0,
+        -7.556,
+        -10.032,
+        0.734
+      ],
+      [
+        118.9,
+        -7.554,
+        -10.03,
+        0.731
+      ],
+      [
+        121.8,
+        -7.557,
+        -10.021,
+        0.75
+      ],
+      [
+        124.7,
+        -7.555,
+        -10.019,
+        0.747
+      ],
+      [
+        127.6,
+        -7.556,
+        -10.02,
+        0.722
+      ],
+      [
+        130.5,
+        -7.554,
+        -10.018,
+        0.717
+      ],
+      [
+        133.4,
+        -7.554,
+        -10.015,
+        0.716
+      ],
+      [
+        136.3,
+        -7.552,
+        -10.013,
+        0.711
+      ],
+      [
+        139.2,
+        -7.55,
+        -10.011,
+        0.707
+      ],
+      [
+        142.1,
+        -7.548,
+        -10.009,
+        0.702
+      ],
+      [
+        145.0,
+        -7.553,
+        -9.996,
+        0.731
+      ],
+      [
+        147.9,
+        -7.55,
+        -9.994,
+        0.728
+      ],
+      [
+        150.8,
+        -7.553,
+        -9.997,
+        0.697
+      ],
+      [
+        153.7,
+        -7.55,
+        -9.995,
+        0.691
+      ],
+      [
+        156.6,
+        -7.551,
+        -9.992,
+        0.687
+      ],
+      [
+        159.5,
+        -7.549,
+        -9.99,
+        0.68
+      ],
+      [
+        162.4,
+        -7.55,
+        -9.991,
+        0.655
+      ],
+      [
+        165.3,
+        -7.548,
+        -9.99,
+        0.647
+      ],
+      [
+        168.2,
+        -7.547,
+        -9.988,
+        0.64
+      ],
+      [
+        171.1,
+        -7.545,
+        -9.986,
+        0.632
+      ],
+      [
+        174.0,
+        -7.546,
+        -9.987,
+        0.607
+      ],
+      [
+        176.9,
+        -7.544,
+        -9.986,
+        0.6
+      ],
+      [
+        179.8,
+        -7.543,
+        -9.985,
+        0.593
+      ],
+      [
+        182.7,
+        -7.541,
+        -9.983,
+        0.586
+      ],
+      [
+        185.6,
+        -7.539,
+        -9.982,
+        0.579
+      ],
+      [
+        188.5,
+        -7.537,
+        -9.98,
+        0.572
+      ],
+      [
+        191.4,
+        -7.54,
+        -9.975,
+        0.573
+      ],
+      [
+        194.3,
+        -7.539,
+        -9.974,
+        0.565
+      ],
+      [
+        197.2,
+        -7.537,
+        -9.973,
+        0.558
+      ],
+      [
+        200.1,
+        -7.535,
+        -9.971,
+        0.551
+      ],
+      [
+        203.0,
+        -7.56,
+        -9.833,
+        0.966
+      ],
+      [
+        205.9,
+        -7.563,
+        -9.758,
+        1.329
+      ],
+      [
+        208.8,
+        -7.571,
+        -9.782,
+        1.201
+      ],
+      [
+        211.7,
+        -7.57,
+        -9.78,
+        1.199
+      ],
+      [
+        214.6,
+        -7.567,
+        -9.778,
+        0.607
+      ],
+      [
+        217.5,
+        -7.566,
+        -9.777,
+        0.603
+      ],
+      [
+        220.4,
+        -7.564,
+        -9.776,
+        0.599
+      ],
+      [
+        223.3,
+        -7.561,
+        -9.774,
+        0.593
+      ],
+      [
+        226.2,
+        -7.194,
+        -9.553,
+        0.57
+      ],
+      [
+        231.2,
+        -7.196,
+        -8.018,
+        0.555
+      ]
+    ],
+    "harness_events": [
+      "[mission] aborting 5.0s after first collision (t=231.27s, collisions=187)"
+    ],
+    "controller_output": [
+      "DBG [0] Planned 106 waypoints",
+      "DBG [t0.00] waiting clearance 1/5",
+      "DBG [t0.02] waiting clearance 2/5",
+      "DBG [t0.03] waiting clearance 3/5",
+      "DBG [t0.05] waiting clearance 4/5",
+      "DBG [t0.07] wp:2/105 d:0.65 e:-0.62 v:0.00 w:-0.80",
+      "DBG [t0.08] wp:2/105 d:0.65 e:-0.62 v:0.00 w:-0.80",
+      "DBG [t0.10] wp:2/105 d:0.65 e:-0.62 v:0.00 w:-0.80",
+      "DBG [t0.12] wp:2/105 d:0.65 e:-0.62 v:0.00 w:-0.80",
+      "DBG [t0.13] wp:2/105 d:0.65 e:-0.62 v:0.00 w:-0.80",
+      "DBG [t0.50] wp:2/105 d:0.65 e:-0.42 v:0.00 w:-0.63",
+      "DBG [t1.00] wp:2/105 d:0.55 e:-0.23 v:0.37 w:-0.34",
+      "DBG [t1.50] wp:2/105 d:0.38 e:-0.14 v:0.29 w:-0.21",
+      "DBG [t2.00] wp:3/105 d:0.50 e:-0.18 v:0.35 w:-0.27",
+      "DBG [t2.50] wp:4/105 d:0.72 e:0.30 v:0.46 w:0.45",
+      "DBG [t3.00] waiting clearance 2/5",
+      "DBG [t3.50] stop, dyn obs 1.14m",
+      "DBG [t4.00] stop, dyn obs 1.03m",
+      "DBG [t4.50] stop, dyn obs 0.98m",
+      "DBG [t5.00] stop, dyn obs 0.98m",
+      "DBG [t5.50] stop, dyn obs 0.98m",
+      "DBG [t6.00] stop, dyn obs 0.99m",
+      "DBG [t6.50] stop, dyn obs 1.05m",
+      "DBG [t7.00] stop, dyn obs 1.16m",
+      "DBG [t7.50] wp:4/105 d:0.51 e:0.22 v:0.35 w:0.34",
+      "DBG [t8.00] wp:4/105 d:0.35 e:0.14 v:0.28 w:0.22",
+      "DBG [t8.50] wp:5/105 d:0.57 e:0.15 v:0.39 w:0.22",
+      "DBG [t9.00] wp:5/105 d:0.40 e:0.09 v:0.30 w:0.14",
+      "DBG [t9.50] stop, dyn obs 1.05m",
+      "DBG [t10.00] stop, dyn obs 0.81m",
+      "DBG [t10.50] stop, dyn obs 0.59m",
+      "DBG [t11.00] stop, dyn obs 0.43m",
+      "DBG [t11.50] stop, dyn obs 0.35m",
+      "DBG [t12.00] stop, dyn obs 0.35m",
+      "DBG [t12.50] stop, dyn obs 0.35m",
+      "DBG [t13.00] stop, dyn obs 0.38m",
+      "DBG [t14.00] stop, dyn obs 0.73m",
+      "DBG [t14.50] stop, dyn obs 0.95m",
+      "DBG [t15.00] stop, dyn obs 1.04m",
+      "DBG [t15.50] stop, dyn obs 0.81m",
+      "DBG [t211.50] stop, dyn obs 1.19m",
+      "DBG [t212.00] wp:6/105 d:0.39 e:-0.72 v:0.00 w:-0.80",
+      "DBG [t212.50] wp:6/105 d:0.39 e:-0.35 v:0.00 w:-0.53",
+      "DBG [t213.00] stop, dyn obs 0.96m",
+      "DBG [t213.50] stop, dyn obs 0.73m",
+      "DBG [t214.00] stop, dyn obs 0.51m",
+      "DBG [t214.50] stop, dyn obs 0.35m",
+      "DBG [t215.00] stop, dyn obs 0.27m",
+      "DBG [t215.50] stop, dyn obs 0.27m",
+      "DBG [t216.00] stop, dyn obs 0.27m",
+      "DBG [t216.50] stop, dyn obs 0.32m",
+      "DBG [t217.00] stop, dyn obs 0.53m",
+      "DBG [t217.50] stop, dyn obs 0.75m",
+      "DBG [t218.00] stop, dyn obs 0.82m",
+      "DBG [t218.50] stop, dyn obs 0.59m",
+      "DBG [t219.00] stop, dyn obs 0.38m",
+      "DBG [t219.50] stop, dyn obs 0.27m",
+      "DBG [t220.00] stop, dyn obs 0.27m",
+      "DBG [t220.50] stop, dyn obs 0.27m",
+      "DBG [t221.00] stop, dyn obs 0.35m",
+      "DBG [t221.50] stop, dyn obs 0.43m",
+      "DBG [t222.00] stop, dyn obs 0.65m",
+      "DBG [t222.50] stop, dyn obs 0.88m",
+      "DBG [t223.00] stop, dyn obs 1.12m",
+      "DBG [t223.50] wp:7/105 d:0.74 e:0.04 v:0.47 w:0.06",
+      "DBG [t224.00] wp:7/105 d:0.53 e:0.05 v:0.37 w:0.07",
+      "DBG [t224.50] stop, dyn obs 1.18m",
+      "DBG [t225.00] stop, dyn obs 0.95m",
+      "DBG [t225.50] stop, dyn obs 0.70m",
+      "DBG [t226.00] stop, dyn obs 0.45m",
+      "DBG [t226.50] stop, dyn obs 0.34m",
+      "DBG [t227.00] stop, dyn obs 0.34m",
+      "DBG [t227.50] stop, dyn obs 0.34m",
+      "DBG [t228.00] stop, dyn obs 0.34m",
+      "DBG [t228.50] stop, dyn obs 0.34m",
+      "DBG [t229.00] stop, dyn obs 0.34m",
+      "DBG [t229.50] stop, dyn obs 0.34m",
+      "DBG [t230.00] stop, dyn obs 0.54m",
+      "DBG [t230.50] stop, dyn obs 0.80m",
+      "DBG [t231.00] stop, dyn obs 1.04m"
+    ],
+    "controller_output_omitted_lines": 391,
+    "wall_s": 298.4
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB59_a2_t1_test04",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 28.8445,
+    "collisions": 187,
+    "partners": [
+      "/World/arena_mover_00"
+    ],
+    "first_collision_t": 226.267,
+    "time_to_goal_s": null,
+    "sim_time_s": 232.267,
+    "runtime_error": null,
+    "wall_s": 298.4,
+    "dbg_lines": 471,
+    "test": 4
+  }
+}

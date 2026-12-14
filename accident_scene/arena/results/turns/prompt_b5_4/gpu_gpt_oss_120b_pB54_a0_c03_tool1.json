@@ -1,0 +1,616 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-9e2592381b76e725",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\n# ===========================================================================\\n\\n# ----------------------------------------------------------------------\\n# Waypoint list (x, y). The last waypoint is the GOAL position.\\n# These points were chosen to stay at least ~1.1\\u202fm away from all static\\n# obstacles (boxes, pillars, walls, etc.) as verified with `segment_clearance()`.\\n# ----------------------------------------------------------------------\\n_WAYPOINTS = [\\n    (-5.0, -9.0),   # east of the start, south of all lower boxes\\n    (-5.0, 5.5),    # move north, staying left of the central corridor\\n    (5.0, 5.5),     # east across the open area above the low boxes\\n    (5.0, 14.5),    # north, west of the large box 06\\n    (GOAL[0], GOAL[1]),  # final goal position\\n]\\n\\n# ----------------------------------------------------------------------\\n# Simple state holder \\u2013 persists between controller() calls.\\n# ----------------------------------------------------------------------\\n_state = {\\n    \\\"wp_idx\\\": 0,          # index of the current waypoint in _WAYPOINTS\\n    \\\"avoid\\\": False,       # are we currently avoiding a dynamic obstacle?\\n    \\\"avoid_dir\\\": 0.0,     # preferred turn direction while avoiding (rad/s)\\n}\\n\\n# ----------------------------------------------------------------------\\n# Helper math utilities (same as in the reference implementation)\\n# ----------------------------------------------------------------------\\ndef _wrap(a):\\n    \\\"\\\"\\\"Wrap angle to [-\\u03c0, \\u03c0].\\\"\\\"\\\"\\n    return math.atan2(math.sin(a), math.cos(a))\\n\\n\\ndef _clamp(v, lo, hi):\\n    return max(lo, min(v, hi))\\n\\n\\n# ----------------------------------------------------------------------\\n# Main controller\\n# ----------------------------------------------------------------------\\ndef controller(t, pose, env):\\n    \\\"\\\"\\\"\\n    Follow the predefined waypoint list while reacting to unmapped (moving)\\n    obstacles detected by the on\\u2011board sensors.\\n\\n    The controller uses the same pure\\u2011pursuit law that was verified to work\\n    for static waypoints, but adds a very lightweight reactive avoidance:\\n      * All 2\\u2011D lidar points are gathered, transformed to world coordinates,\\n        and filtered with `unmapped_points()` so that only points belonging\\n        to *unknown* (i.e. moving) objects remain.\\n      * If any such point is closer than `SAFE_DIST` in front of the robot,\\n        the robot stops forward motion and rotates away from the closest\\n        point until the danger disappears.\\n    \\\"\\\"\\\"\\n    # ------------------------------------------------------------------\\n    # Parameters\\n    # ------------------------------------------------------------------\\n    SAFE_DIST = 0.8          # [m] distance at which we start avoiding\\n    FRONT_ANGLE = math.radians(90)   # +/- 90\\u00b0 in front of the robot\\n    MAX_TURN = 0.8          # [rad/s] limit for avoidance turning\\n    WAYPOINT_TOL = 0.35      # distance tolerance for waypoint switching\\n    ALIGN_TOL = 0.05         # yaw tolerance for final alignment\\n\\n    # ------------------------------------------------------------------\\n    # 1) Sensor reading \\u2013 combine front and back 2\\u2011D lidar scans\\n    # ------------------------------------------------------------------\\n    pts_front = lidar2d_points(\\\"front\\\")   # (N,2) in robot frame\\n    pts_back = lidar2d_points(\\\"back\\\")\\n    pts_robot = np.vstack([pts_front, pts_back]) if pts_front.size else pts_back\\n\\n    # Transform to world coordinates\\n    if pts_robot.size:\\n        pts_world = to_world(pts_robot, pose)\\n        # Keep only points that are *not* part of the static map\\n        unmapped = unmapped_points(pts_world, margin=0.2)\\n    else:\\n        unmapped = np.zeros((0, 3))\\n\\n    # ------------------------------------------------------------------\\n    # 2) Detect a nearby unmapped obstacle in the forward sector\\n    # ------------------------------------------------------------------\\n    avoid_now = False\\n    avoid_dir = 0.0\\n\\n    if unmapped.shape[0]:\\n        # Convert world points back to robot\\u2011local coordinates for easy angle test\\n        dx = unmapped[:, 0] - pose[0]\\n        dy = unmapped[:, 1] - pose[1]\\n        c, s = math.cos(-pose[2]), math.sin(-pose[2])   # rotate by -yaw\\n        local_x = c * dx - s * dy\\n        local_y = s * dx + c * dy\\n        # polar coordinates in robot frame\\n        r = np.hypot(local_x, local_y)\\n        theta = np.arctan2(local_y, local_x)          # 0 = forward, + left\\n\\n        # Points that are in front half\\u2011plane and within SAFE_DIST\\n        mask = (np.abs(theta) <= FRONT_ANGLE) & (r < SAFE_DIST)\\n        if np.any(mask):\\n            avoid_now = True\\n            # Choose turn direction opposite to the average angle of the danger points\\n            danger_angles = theta[mask]\\n            mean_angle = np.mean(danger_angles)\\n            avoid_dir = -_clamp(1.5 * mean_angle, -MAX_TURN, MAX_TURN)\\n\\n    # ------------------------------------------------------------------\\n    # 3) State handling \\u2013 remember we are in avoidance mode until cleared\\n    # ------------------------------------------------------------------\\n    if _state[\\\"avoid\\\"]:\\n        # stay in avoidance mode until no close unmapped points remain\\n        if not avoid_now:\\n            _state[\\\"avoid\\\"] = False\\n    else:\\n        if avoid_now:\\n            _state[\\\"avoid\\\"] = True\\n            _state[\\\"avoid_dir\\\"] = avoid_dir\\n\\n    # ------------------------------------------------------------------\\n    # 4) If avoiding, rotate in place; otherwise follow waypoints\\n    # ------------------------------------------------------------------\\n    if _state[\\\"avoid\\\"]:\\n        # stop forward motion, rotate away from the obstacle\\n        v = 0.0\\n        w = _state[\\\"avoid_dir\\\"]\\n        return v, w, False\\n\\n    # ------------------------------------------------------------------\\n    # 5) Pure\\u2011pursuit waypoint tracking (the verified method)\\n    # ------------------------------------------------------------------\\n    wp_idx = _state[\\\"wp_idx\\\"]\\n    tx, ty = _WAYPOINTS[wp_idx]\\n\\n    # distance and heading error to the current waypoint\\n    dx = tx - pose[0]\\n    dy = ty - pose[1]\\n    dist = math.hypot(dx, dy)\\n    target_yaw = math.atan2(dy, dx)\\n    e = _wrap(target_yaw - pose[2])\\n\\n    # Switch to next waypoint if we are close enough (except for the final goal)\\n    if wp_idx < len(_WAYPOINTS) - 1 and dist < WAYPOINT_TOL:\\n        _state[\\\"wp_idx\\\"] = wp_idx + 1\\n        wp_idx = _state[\\\"wp_idx\\\"]\\n        tx, ty = _WAYPOINTS[wp_idx]\\n        dx = tx - pose[0]\\n        dy = ty - pose[1]\\n        dist = math.hypot(dx, dy)\\n        target_yaw = math.atan2(dy, dx)\\n        e = _wrap(target_yaw - pose[2])\\n\\n    # ------------------------------------------------------------------\\n    # 6) Final goal handling (alignment & termination)\\n    # ------------------------------------------------------------------\\n    if wp_idx == len(_WAYPOINTS) - 1:\\n        # We are heading for the final GOAL position\\n        if dist < 0.25:\\n            # Align to the required final yaw\\n            e_align = _wrap(GOAL[2] - pose[2])\\n            w_align = _clamp(1.5 * e_align, -0.6, 0.6)\\n            v = 0.0\\n            if abs(e_align) < ALIGN_TOL:\\n                # Goal reached and aligned \\u2013 finish the mission\\n                return 0.0, 0.0, True\\n            return v, w_align, False\\n\\n    # ------------------------------------------------------------------\\n    # 7) Normal waypoint pursuit law (same as the reference)\\n    # ------------------------------------------------------------------\\n    if abs(e) > 0.35:\\n        # turn in place\\n        v = 0.0\\n        w = _clamp(1.5 * e, -0.8, 0.8)\\n    else:\\n        v = min(0.6, 0.5 * dist + 0.1)\\n        w = _clamp(1.5 * e, -0.8, 0.8)\\n\\n    # ------------------------------------------------------------------\\n    # 8) Debug output (visible in `controller_output` of the harness)\\n    # ------------------------------------------------------------------\\n    print(\\n        \\\"DBG\\\",\\n        {\\n            \\\"t\\\": round(t, 2),\\n            \\\"wp_idx\\\": _state[\\\"wp_idx\\\"],\\n            \\\"pose\\\": tuple(round(v, 3) for v in pose),\\n            \\\"target\\\": (tx, ty),\\n            \\\"dist\\\": round(dist, 3),\\n            \\\"e\\\": round(e, 3),\\n            \\\"v\\\": round(v, 3),\\n            \\\"w\\\": round(w, 3),\\n            \\\"avoid\\\": _state[\\\"avoid\\\"],\\n            \\\"avoid_dir\\\": round(_state.get(\\\"avoid_dir\\\", 0.0), 3),\\n            \\\"unmapped_cnt\\\": int(unmapped.shape[0]),\\n        },\\n    )\\n\\n    return v, w, False\\n\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\n# ----------------------------------------------------------------------\n# Waypoint list (x, y). The last waypoint is the GOAL position.\n# These points were chosen to stay at least ~1.1 m away from all static\n# obstacles (boxes, pillars, walls, etc.) as verified with `segment_clearance()`.\n# ----------------------------------------------------------------------\n_WAYPOINTS = [\n    (-5.0, -9.0),   # east of the start, south of all lower boxes\n    (-5.0, 5.5),    # move north, staying left of the central corridor\n    (5.0, 5.5),     # east across the open area above the low boxes\n    (5.0, 14.5),    # north, west of the large box 06\n    (GOAL[0], GOAL[1]),  # final goal position\n]\n\n# ----------------------------------------------------------------------\n# Simple state holder – persists between controller() calls.\n# ----------------------------------------------------------------------\n_state = {\n    \"wp_idx\": 0,          # index of the current waypoint in _WAYPOINTS\n    \"avoid\": False,       # are we currently avoiding a dynamic obstacle?\n    \"avoid_dir\": 0.0,     # preferred turn direction while avoiding (rad/s)\n}\n\n# ----------------------------------------------------------------------\n# Helper math utilities (same as in the reference implementation)\n# ----------------------------------------------------------------------\ndef _wrap(a):\n    \"\"\"Wrap angle to [-π, π].\"\"\"\n    return math.atan2(math.sin(a), math.cos(a))\n\n\ndef _clamp(v, lo, hi):\n    return max(lo, min(v, hi))\n\n\n# ----------------------------------------------------------------------\n# Main controller\n# ----------------------------------------------------------------------\ndef controller(t, pose, env):\n    \"\"\"\n    Follow the predefined waypoint list while reacting to unmapped (moving)\n    obstacles detected by the on‑board sensors.\n\n    The controller uses the same pure‑pursuit law that was verified to work\n    for static waypoints, but adds a very lightweight reactive avoidance:\n      * All 2‑D lidar points are gathered, transformed to world coordinates,\n        and filtered with `unmapped_points()` so that only points belonging\n        to *unknown* (i.e. moving) objects remain.\n      * If any such point is closer than `SAFE_DIST` in front of the robot,\n        the robot stops forward motion and rotates away from the closest\n        point until the danger disappears.\n    \"\"\"\n    # ------------------------------------------------------------------\n    # Parameters\n    # ------------------------------------------------------------------\n    SAFE_DIST = 0.8          # [m] distance at which we start avoiding\n    FRONT_ANGLE = math.radians(90)   # +/- 90° in front of the robot\n    MAX_TURN = 0.8          # [rad/s] limit for avoidance turning\n    WAYPOINT_TOL = 0.35      # distance tolerance for waypoint switching\n    ALIGN_TOL = 0.05         # yaw tolerance for final alignment\n\n    # ------------------------------------------------------------------\n    # 1) Sensor reading – combine front and back 2‑D lidar scans\n    # ------------------------------------------------------------------\n    pts_front = lidar2d_points(\"front\")   # (N,2) in robot frame\n    pts_back = lidar2d_points(\"back\")\n    pts_robot = np.vstack([pts_front, pts_back]) if pts_front.size else pts_back\n\n    # Transform to world coordinates\n    if pts_robot.size:\n        pts_world = to_world(pts_robot, pose)\n        # Keep only points that are *not* part of the static map\n        unmapped = unmapped_points(pts_world, margin=0.2)\n    else:\n        unmapped = np.zeros((0, 3))\n\n    # ------------------------------------------------------------------\n    # 2) Detect a nearby unmapped obstacle in the forward sector\n    # ------------------------------------------------------------------\n    avoid_now = False\n    avoid_dir = 0.0\n\n    if unmapped.shape[0]:\n        # Convert world points back to robot‑local coordinates for easy angle test\n        dx = unmapped[:, 0] - pose[0]\n        dy = unmapped[:, 1] - pose[1]\n        c, s = math.cos(-pose[2]), math.sin(-pose[2])   # rotate by -yaw\n        local_x = c * dx - s * dy\n        local_y = s * dx + c * dy\n        # polar coordinates in robot frame\n        r = np.hypot(local_x, local_y)\n        theta = np.arctan2(local_y, local_x)          # 0 = forward, + left\n\n        # Points that are in front half‑plane and within SAFE_DIST\n        mask = (np.abs(theta) <= FRONT_ANGLE) & (r < SAFE_DIST)\n        if np.any(mask):\n            avoid_now = True\n            # Choose turn direction opposite to the average angle of the danger points\n            danger_angles = theta[mask]\n            mean_angle = np.mean(danger_angles)\n            avoid_dir = -_clamp(1.5 * mean_angle, -MAX_TURN, MAX_TURN)\n\n    # ------------------------------------------------------------------\n    # 3) State handling – remember we are in avoidance mode until cleared\n    # ------------------------------------------------------------------\n    if _state[\"avoid\"]:\n        # stay in avoidance mode until no close unmapped points remain\n        if not avoid_now:\n            _state[\"avoid\"] = False\n    else:\n        if avoid_now:\n            _state[\"avoid\"] = True\n            _state[\"avoid_dir\"] = avoid_dir\n\n    # ------------------------------------------------------------------\n    # 4) If avoiding, rotate in place; otherwise follow waypoints\n    # ------------------------------------------------------------------\n    if _state[\"avoid\"]:\n        # stop forward motion, rotate away from the obstacle\n        v = 0.0\n        w = _state[\"avoid_dir\"]\n        return v, w, False\n\n    # ------------------------------------------------------------------\n    # 5) Pure‑pursuit waypoint tracking (the verified method)\n    # ------------------------------------------------------------------\n    wp_idx = _state[\"wp_idx\"]\n    tx, ty = _WAYPOINTS[wp_idx]\n\n    # distance and heading error to the current waypoint\n    dx = tx - pose[0]\n    dy = ty - pose[1]\n    dist = math.hypot(dx, dy)\n    target_yaw = math.atan2(dy, dx)\n    e = _wrap(target_yaw - pose[2])\n\n    # Switch to next waypoint if we are close enough (except for the final goal)\n    if wp_idx < len(_WAYPOINTS) - 1 and dist < WAYPOINT_TOL:\n        _state[\"wp_idx\"] = wp_idx + 1\n        wp_idx = _state[\"wp_idx\"]\n        tx, ty = _WAYPOINTS[wp_idx]\n        dx = tx - pose[0]\n        dy = ty - pose[1]\n        dist = math.hypot(dx, dy)\n        target_yaw = math.atan2(dy, dx)\n        e = _wrap(target_yaw - pose[2])\n\n    # ------------------------------------------------------------------\n    # 6) Final goal handling (alignment & termination)\n    # ------------------------------------------------------------------\n    if wp_idx == len(_WAYPOINTS) - 1:\n        # We are heading for the final GOAL position\n        if dist < 0.25:\n            # Align to the required final yaw\n            e_align = _wrap(GOAL[2] - pose[2])\n            w_align = _clamp(1.5 * e_align, -0.6, 0.6)\n            v = 0.0\n            if abs(e_align) < ALIGN_TOL:\n                # Goal reached and aligned – finish the mission\n                return 0.0, 0.0, True\n            return v, w_align, False\n\n    # ------------------------------------------------------------------\n    # 7) Normal waypoint pursuit law (same as the reference)\n    # ------------------------------------------------------------------\n    if abs(e) > 0.35:\n        # turn in place\n        v = 0.0\n        w = _clamp(1.5 * e, -0.8, 0.8)\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = _clamp(1.5 * e, -0.8, 0.8)\n\n    # ------------------------------------------------------------------\n    # 8) Debug output (visible in `controller_output` of the harness)\n    # ------------------------------------------------------------------\n    print(\n        \"DBG\",\n        {\n            \"t\": round(t, 2),\n            \"wp_idx\": _state[\"wp_idx\"],\n            \"pose\": tuple(round(v, 3) for v in pose),\n            \"target\": (tx, ty),\n            \"dist\": round(dist, 3),\n            \"e\": round(e, 3),\n            \"v\": round(v, 3),\n            \"w\": round(w, 3),\n            \"avoid\": _state[\"avoid\"],\n            \"avoid_dir\": round(_state.get(\"avoid_dir\", 0.0), 3),\n            \"unmapped_cnt\": int(unmapped.shape[0]),\n        },\n    )\n\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 2,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB54_a0_t2_test02",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=28.044m (tol 0.75), yaw_err=0.518rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": false,
+          "reason": "collision",
+          "detail": "collision_count=22, partners=['/World/arena_mover_00']"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 28.141,
+        "final_dist_m": 28.0444,
+        "final_yaw_err_rad": 0.5178,
+        "final_pose": [
+          -5.1894,
+          -8.2493,
+          1.5316
+        ],
+        "collision_count": 22,
+        "collision_partners": [
+          "/World/arena_mover_00"
+        ],
+        "first_collision_t": 5.667,
+        "sim_time_s": 11.667,
+        "wall_time_s": 9.9,
+        "frames": 700
+      },
+      "aborted_after_collision": true,
+      "seed": 42,
+      "_wall_s": 32.1
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        0.15,
+        -9.0,
+        -10.8,
+        1.004
+      ],
+      [
+        0.3,
+        -9.0,
+        -10.799,
+        0.943
+      ],
+      [
+        0.45,
+        -8.999,
+        -10.799,
+        0.838
+      ],
+      [
+        0.6,
+        -8.999,
+        -10.799,
+        0.748
+      ],
+      [
+        0.75,
+        -8.981,
+        -10.784,
+        0.677
+      ],
+      [
+        0.9,
+        -8.926,
+        -10.742,
+        0.622
+      ],
+      [
+        1.05,
+        -8.851,
+        -10.692,
+        0.575
+      ],
+      [
+        1.2,
+        -8.775,
+        -10.645,
+        0.538
+      ],
+      [
+        1.35,
+        -8.697,
+        -10.6,
+        0.508
+      ],
+      [
+        1.5,
+        -8.617,
+        -10.557,
+        0.485
+      ],
+      [
+        1.65,
+        -8.537,
+        -10.516,
+        0.466
+      ],
+      [
+        1.8,
+        -8.456,
+        -10.476,
+        0.451
+      ],
+      [
+        1.95,
+        -8.375,
+        -10.437,
+        0.44
+      ],
+      [
+        2.1,
+        -8.293,
+        -10.399,
+        0.43
+      ],
+      [
+        2.25,
+        -8.211,
+        -10.362,
+        0.423
+      ],
+      [
+        2.4,
+        -8.129,
+        -10.325,
+        0.417
+      ],
+      [
+        2.55,
+        -8.046,
+        -10.289,
+        0.412
+      ],
+      [
+        2.7,
+        -7.963,
+        -10.253,
+        0.409
+      ],
+      [
+        2.85,
+        -7.881,
+        -10.217,
+        0.406
+      ],
+      [
+        3.0,
+        -7.798,
+        -10.182,
+        0.404
+      ],
+      [
+        3.15,
+        -7.715,
+        -10.146,
+        0.402
+      ],
+      [
+        3.3,
+        -7.632,
+        -10.111,
+        0.401
+      ],
+      [
+        3.45,
+        -7.549,
+        -10.076,
+        0.4
+      ],
+      [
+        3.6,
+        -7.466,
+        -10.041,
+        0.4
+      ],
+      [
+        3.75,
+        -7.383,
+        -10.006,
+        0.399
+      ],
+      [
+        3.9,
+        -7.3,
+        -9.971,
+        0.399
+      ],
+      [
+        4.05,
+        -7.216,
+        -9.936,
+        0.399
+      ],
+      [
+        4.2,
+        -7.133,
+        -9.901,
+        0.399
+      ],
+      [
+        4.35,
+        -7.05,
+        -9.866,
+        0.399
+      ],
+      [
+        4.5,
+        -6.967,
+        -9.831,
+        0.399
+      ],
+      [
+        4.65,
+        -6.899,
+        -9.801,
+        0.42
+      ],
+      [
+        4.8,
+        -6.821,
+        -9.766,
+        0.423
+      ],
+      [
+        4.95,
+        -6.738,
+        -9.729,
+        0.419
+      ],
+      [
+        5.1,
+        -6.656,
+        -9.693,
+        0.414
+      ],
+      [
+        5.25,
+        -6.573,
+        -9.656,
+        0.41
+      ],
+      [
+        5.4,
+        -6.49,
+        -9.621,
+        0.406
+      ],
+      [
+        5.55,
+        -6.408,
+        -9.585,
+        0.403
+      ],
+      [
+        5.7,
+        -6.324,
+        -9.55,
+        0.4
+      ],
+      [
+        5.85,
+        -6.249,
+        -9.52,
+        0.322
+      ],
+      [
+        6.0,
+        -6.171,
+        -9.496,
+        0.291
+      ],
+      [
+        6.15,
+        -6.085,
+        -9.469,
+        0.312
+      ],
+      [
+        6.3,
+        -6.0,
+        -9.441,
+        0.333
+      ],
+      [
+        6.45,
+        -5.915,
+        -9.41,
+        0.352
+      ],
+      [
+        6.6,
+        -5.832,
+        -9.379,
+        0.368
+      ],
+      [
+        6.75,
+        -5.755,
+        -9.349,
+        0.382
+      ],
+      [
+        6.9,
+        -5.684,
+        -9.32,
+        0.394
+      ],
+      [
+        7.05,
+        -5.619,
+        -9.292,
+        0.404
+      ],
+      [
+        7.2,
+        -5.559,
+        -9.266,
+        0.413
+      ],
+      [
+        7.35,
+        -5.504,
+        -9.242,
+        0.42
+      ],
+      [
+        7.5,
+        -5.453,
+        -9.218,
+        0.427
+      ],
+      [
+        7.65,
+        -5.405,
+        -9.197,
+        0.432
+      ],
+      [
+        7.8,
+        -5.362,
+        -9.176,
+        0.437
+      ],
+      [
+        7.95,
+        -5.321,
+        -9.157,
+        0.441
+      ],
+      [
+        8.1,
+        -5.291,
+        -9.143,
+        0.455
+      ],
+      [
+        8.25,
+        -5.288,
+        -9.142,
+        0.52
+      ],
+      [
+        8.4,
+        -5.288,
+        -9.141,
+        0.632
+      ],
+      [
+        8.55,
+        -5.288,
+        -9.141,
+        0.75
+      ],
+      [
+        8.7,
+        -5.288,
+        -9.142,
+        0.869
+      ],
+      [
+        8.85,
+        -5.288,
+        -9.142,
+        0.988
+      ],
+      [
+        9.0,
+        -5.289,
+        -9.142,
+        1.104
+      ],
+      [
+        9.15,
+        -5.289,
+        -9.142,
+        1.201
+      ],
+      [
+        9.3,
+        -5.286,
+        -9.132,
+        1.276
+      ],
+      [
+        9.45,
+        -5.272,
+        -9.08,
+        1.335
+      ],
+      [
+        9.6,
+        -5.253,
+        -8.994,
+        1.383
+      ],
+      [
+        9.75,
+        -5.239,
+        -8.905,
+        1.421
+      ],
+      [
+        9.9,
+        -5.227,
+        -8.816,
+        1.451
+      ],
+      [
+        10.05,
+        -5.217,
+        -8.726,
+        1.475
+      ],
+      [
+        10.2,
+        -5.21,
+        -8.636,
+        1.494
+      ],
+      [
+        10.35,
+        -5.203,
+        -8.546,
+        1.508
+      ],
+      [
+        10.5,
+        -5.198,
+        -8.457,
+        1.519
+      ],
+      [
+        10.65,
+        -5.194,
+        -8.366,
+        1.528
+      ],
+      [
+        10.67,
+        -5.194,
+        -8.356,
+        1.529
+      ]
+    ],
+    "harness_events": [
+      "[mission] aborting 5.0s after first collision (t=10.67s, collisions=22)"
+    ],
+    "controller_output": [
+      "DBG {'t': 0.0, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.014), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.591, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 0}",
+      "DBG {'t': 0.02, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.014), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.591, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 0}",
+      "DBG {'t': 0.03, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.014), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.591, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 0}",
+      "DBG {'t': 0.05, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.014), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.591, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 172}",
+      "DBG {'t': 0.07, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.014), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.591, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 172}",
+      "DBG {'t': 0.08, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.013), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.59, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 174}",
+      "DBG {'t': 0.1, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.012), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.589, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 174}",
+      "DBG {'t': 0.12, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.01), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.587, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 174}",
+      "DBG {'t': 0.13, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.008), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.585, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 174}",
+      "DBG {'t': 0.15, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.004), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.582, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 174}",
+      "DBG {'t': 0.17, 'wp_idx': 0, 'pose': (-9.0, -10.8, 1.0), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.578, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 180}",
+      "DBG {'t': 0.18, 'wp_idx': 0, 'pose': (-9.0, -10.8, 0.996), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.573, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 199}",
+      "DBG {'t': 0.2, 'wp_idx': 0, 'pose': (-9.0, -10.8, 0.99), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.567, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 211}",
+      "DBG {'t': 0.22, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.984), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.561, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 241}",
+      "DBG {'t': 0.23, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.977), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.554, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 284}",
+      "DBG {'t': 0.25, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.97), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.547, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 318}",
+      "DBG {'t': 0.27, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.961), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.538, 'v': 0.0, 'w': -0.8, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 363}",
+      "DBG {'t': 0.28, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.952), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.529, 'v': 0.0, 'w': -0.794, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 308}",
+      "DBG {'t': 0.3, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.942), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.52, 'v': 0.0, 'w': -0.78, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 352}",
+      "DBG {'t': 0.32, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.932), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.509, 'v': 0.0, 'w': -0.764, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 413}",
+      "DBG {'t': 0.33, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.921), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.498, 'v': 0.0, 'w': -0.747, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 484}",
+      "DBG {'t': 0.35, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.909), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.486, 'v': 0.0, 'w': -0.729, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 525}",
+      "DBG {'t': 0.37, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.897), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.474, 'v': 0.0, 'w': -0.711, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 569}",
+      "DBG {'t': 0.38, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.885), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.462, 'v': 0.0, 'w': -0.693, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 403}",
+      "DBG {'t': 0.4, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.872), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.45, 'v': 0.0, 'w': -0.675, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 457}",
+      "DBG {'t': 0.42, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.861), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.438, 'v': 0.0, 'w': -0.657, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 501}",
+      "DBG {'t': 0.43, 'wp_idx': 0, 'pose': (-9.0, -10.799, 0.849), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.426, 'v': 0.0, 'w': -0.639, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 544}",
+      "DBG {'t': 0.45, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.838), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.415, 'v': 0.0, 'w': -0.623, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 601}",
+      "DBG {'t': 0.47, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.827), 'target': (-5.0, -9.0), 'dist': 4.386, 'e': -0.404, 'v': 0.0, 'w': -0.606, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 664}",
+      "DBG {'t': 0.48, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.816), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.393, 'v': 0.0, 'w': -0.59, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 409}",
+      "DBG {'t': 0.5, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.805), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.383, 'v': 0.0, 'w': -0.574, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 453}",
+      "DBG {'t': 0.52, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.795), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.372, 'v': 0.0, 'w': -0.559, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 490}",
+      "DBG {'t': 0.53, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.785), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.363, 'v': 0.0, 'w': -0.544, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 526}",
+      "DBG {'t': 0.55, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.776), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.353, 'v': 0.0, 'w': -0.529, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 562}",
+      "DBG {'t': 0.57, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.766), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.343, 'v': 0.6, 'w': -0.515, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 596}",
+      "DBG {'t': 0.58, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.757), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.334, 'v': 0.6, 'w': -0.501, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 330}",
+      "DBG {'t': 0.6, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.748), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.325, 'v': 0.6, 'w': -0.488, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 387}",
+      "DBG {'t': 0.62, 'wp_idx': 0, 'pose': (-8.999, -10.799, 0.739), 'target': (-5.0, -9.0), 'dist': 4.385, 'e': -0.316, 'v': 0.6, 'w': -0.475, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 408}",
+      "DBG {'t': 0.63, 'wp_idx': 0, 'pose': (-8.998, -10.798, 0.731), 'target': (-5.0, -9.0), 'dist': 4.384, 'e': -0.308, 'v': 0.6, 'w': -0.462, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 439}",
+      "DBG {'t': 0.65, 'wp_idx': 0, 'pose': (-8.997, -10.797, 0.722), 'target': (-5.0, -9.0), 'dist': 4.382, 'e': -0.3, 'v': 0.6, 'w': -0.45, 'avoid': False, 'avoid_dir': 0.0, 'unmapped_cnt': 465}",
+      "DBG {'t': 10.0, 'wp_idx': 1, 'pose': (-5.22, -8.756, 1.468), 'target': (-5.0, 5.5), 'dist': 14.258, 'e': 0.088, 'v': 0.6, 'w': 0.131, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 611}",
+      "DBG {'t': 10.02, 'wp_idx': 1, 'pose': (-5.219, -8.746, 1.47), 'target': (-5.0, 5.5), 'dist': 14.248, 'e': 0.085, 'v': 0.6, 'w': 0.128, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 681}",
+      "DBG {'t': 10.03, 'wp_idx': 1, 'pose': (-5.218, -8.736, 1.473), 'target': (-5.0, 5.5), 'dist': 14.238, 'e': 0.083, 'v': 0.6, 'w': 0.124, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 768}",
+      "DBG {'t': 10.05, 'wp_idx': 1, 'pose': (-5.217, -8.726, 1.475), 'target': (-5.0, 5.5), 'dist': 14.228, 'e': 0.08, 'v': 0.6, 'w': 0.121, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 854}",
+      "DBG {'t': 10.07, 'wp_idx': 1, 'pose': (-5.216, -8.716, 1.477), 'target': (-5.0, 5.5), 'dist': 14.218, 'e': 0.078, 'v': 0.6, 'w': 0.117, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 955}",
+      "DBG {'t': 10.08, 'wp_idx': 1, 'pose': (-5.215, -8.706, 1.48), 'target': (-5.0, 5.5), 'dist': 14.208, 'e': 0.076, 'v': 0.6, 'w': 0.114, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 512}",
+      "DBG {'t': 10.1, 'wp_idx': 1, 'pose': (-5.214, -8.696, 1.482), 'target': (-5.0, 5.5), 'dist': 14.198, 'e': 0.074, 'v': 0.6, 'w': 0.111, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 561}",
+      "DBG {'t': 10.12, 'wp_idx': 1, 'pose': (-5.214, -8.686, 1.484), 'target': (-5.0, 5.5), 'dist': 14.188, 'e': 0.072, 'v': 0.6, 'w': 0.108, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 606}",
+      "DBG {'t': 10.13, 'wp_idx': 1, 'pose': (-5.213, -8.676, 1.486), 'target': (-5.0, 5.5), 'dist': 14.178, 'e': 0.07, 'v': 0.6, 'w': 0.105, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 682}",
+      "DBG {'t': 10.15, 'wp_idx': 1, 'pose': (-5.212, -8.666, 1.488), 'target': (-5.0, 5.5), 'dist': 14.168, 'e': 0.068, 'v': 0.6, 'w': 0.102, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 755}",
+      "DBG {'t': 10.17, 'wp_idx': 1, 'pose': (-5.211, -8.656, 1.49), 'target': (-5.0, 5.5), 'dist': 14.158, 'e': 0.066, 'v': 0.6, 'w': 0.099, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 830}",
+      "DBG {'t': 10.18, 'wp_idx': 1, 'pose': (-5.21, -8.646, 1.492), 'target': (-5.0, 5.5), 'dist': 14.148, 'e': 0.064, 'v': 0.6, 'w': 0.096, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 433}",
+      "DBG {'t': 10.2, 'wp_idx': 1, 'pose': (-5.21, -8.636, 1.494), 'target': (-5.0, 5.5), 'dist': 14.138, 'e': 0.062, 'v': 0.6, 'w': 0.094, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 490}",
+      "DBG {'t': 10.22, 'wp_idx': 1, 'pose': (-5.209, -8.626, 1.495), 'target': (-5.0, 5.5), 'dist': 14.128, 'e': 0.061, 'v': 0.6, 'w': 0.091, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 549}",
+      "DBG {'t': 10.23, 'wp_idx': 1, 'pose': (-5.208, -8.616, 1.497), 'target': (-5.0, 5.5), 'dist': 14.118, 'e': 0.059, 'v': 0.6, 'w': 0.088, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 608}",
+      "DBG {'t': 10.25, 'wp_idx': 1, 'pose': (-5.207, -8.606, 1.499), 'target': (-5.0, 5.5), 'dist': 14.108, 'e': 0.057, 'v': 0.6, 'w': 0.086, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 657}",
+      "DBG {'t': 10.27, 'wp_idx': 1, 'pose': (-5.207, -8.596, 1.501), 'target': (-5.0, 5.5), 'dist': 14.098, 'e': 0.056, 'v': 0.6, 'w': 0.083, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 722}",
+      "DBG {'t': 10.28, 'wp_idx': 1, 'pose': (-5.206, -8.586, 1.502), 'target': (-5.0, 5.5), 'dist': 14.088, 'e': 0.054, 'v': 0.6, 'w': 0.081, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 414}",
+      "DBG {'t': 10.3, 'wp_idx': 1, 'pose': (-5.205, -8.576, 1.504), 'target': (-5.0, 5.5), 'dist': 14.078, 'e': 0.053, 'v': 0.6, 'w': 0.079, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 453}",
+      "DBG {'t': 10.32, 'wp_idx': 1, 'pose': (-5.205, -8.566, 1.505), 'target': (-5.0, 5.5), 'dist': 14.068, 'e': 0.051, 'v': 0.6, 'w': 0.077, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 500}",
+      "DBG {'t': 10.33, 'wp_idx': 1, 'pose': (-5.204, -8.556, 1.507), 'target': (-5.0, 5.5), 'dist': 14.058, 'e': 0.05, 'v': 0.6, 'w': 0.074, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 547}",
+      "DBG {'t': 10.35, 'wp_idx': 1, 'pose': (-5.203, -8.547, 1.508), 'target': (-5.0, 5.5), 'dist': 14.048, 'e': 0.048, 'v': 0.6, 'w': 0.072, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 612}",
+      "DBG {'t': 10.37, 'wp_idx': 1, 'pose': (-5.203, -8.537, 1.509), 'target': (-5.0, 5.5), 'dist': 14.038, 'e': 0.047, 'v': 0.6, 'w': 0.07, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 674}",
+      "DBG {'t': 10.38, 'wp_idx': 1, 'pose': (-5.202, -8.527, 1.511), 'target': (-5.0, 5.5), 'dist': 14.028, 'e': 0.046, 'v': 0.6, 'w': 0.068, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 404}",
+      "DBG {'t': 10.4, 'wp_idx': 1, 'pose': (-5.202, -8.517, 1.512), 'target': (-5.0, 5.5), 'dist': 14.018, 'e': 0.044, 'v': 0.6, 'w': 0.066, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 413}",
+      "DBG {'t': 10.42, 'wp_idx': 1, 'pose': (-5.201, -8.507, 1.513), 'target': (-5.0, 5.5), 'dist': 14.008, 'e': 0.043, 'v': 0.6, 'w': 0.064, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 424}",
+      "DBG {'t': 10.43, 'wp_idx': 1, 'pose': (-5.2, -8.497, 1.515), 'target': (-5.0, 5.5), 'dist': 13.998, 'e': 0.042, 'v': 0.6, 'w': 0.063, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 466}",
+      "DBG {'t': 10.45, 'wp_idx': 1, 'pose': (-5.2, -8.487, 1.516), 'target': (-5.0, 5.5), 'dist': 13.988, 'e': 0.041, 'v': 0.6, 'w': 0.061, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 503}",
+      "DBG {'t': 10.47, 'wp_idx': 1, 'pose': (-5.199, -8.477, 1.517), 'target': (-5.0, 5.5), 'dist': 13.978, 'e': 0.039, 'v': 0.6, 'w': 0.059, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 569}",
+      "DBG {'t': 10.48, 'wp_idx': 1, 'pose': (-5.199, -8.467, 1.518), 'target': (-5.0, 5.5), 'dist': 13.968, 'e': 0.038, 'v': 0.6, 'w': 0.057, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 400}",
+      "DBG {'t': 10.5, 'wp_idx': 1, 'pose': (-5.198, -8.457, 1.519), 'target': (-5.0, 5.5), 'dist': 13.958, 'e': 0.037, 'v': 0.6, 'w': 0.056, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 402}",
+      "DBG {'t': 10.52, 'wp_idx': 1, 'pose': (-5.198, -8.447, 1.52), 'target': (-5.0, 5.5), 'dist': 13.948, 'e': 0.036, 'v': 0.6, 'w': 0.054, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 405}",
+      "DBG {'t': 10.53, 'wp_idx': 1, 'pose': (-5.197, -8.437, 1.522), 'target': (-5.0, 5.5), 'dist': 13.938, 'e': 0.035, 'v': 0.6, 'w': 0.053, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 415}",
+      "DBG {'t': 10.55, 'wp_idx': 1, 'pose': (-5.197, -8.427, 1.523), 'target': (-5.0, 5.5), 'dist': 13.928, 'e': 0.034, 'v': 0.6, 'w': 0.051, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 439}",
+      "DBG {'t': 10.57, 'wp_idx': 1, 'pose': (-5.196, -8.416, 1.524), 'target': (-5.0, 5.5), 'dist': 13.918, 'e': 0.033, 'v': 0.6, 'w': 0.05, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 478}",
+      "DBG {'t': 10.58, 'wp_idx': 1, 'pose': (-5.196, -8.406, 1.525), 'target': (-5.0, 5.5), 'dist': 13.908, 'e': 0.032, 'v': 0.6, 'w': 0.048, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 399}",
+      "DBG {'t': 10.6, 'wp_idx': 1, 'pose': (-5.195, -8.396, 1.525), 'target': (-5.0, 5.5), 'dist': 13.898, 'e': 0.031, 'v': 0.6, 'w': 0.047, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 399}",
+      "DBG {'t': 10.62, 'wp_idx': 1, 'pose': (-5.195, -8.386, 1.526), 'target': (-5.0, 5.5), 'dist': 13.888, 'e': 0.03, 'v': 0.6, 'w': 0.046, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 400}",
+      "DBG {'t': 10.63, 'wp_idx': 1, 'pose': (-5.195, -8.376, 1.527), 'target': (-5.0, 5.5), 'dist': 13.878, 'e': 0.03, 'v': 0.6, 'w': 0.044, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 402}",
+      "DBG {'t': 10.65, 'wp_idx': 1, 'pose': (-5.194, -8.366, 1.528), 'target': (-5.0, 5.5), 'dist': 13.868, 'e': 0.029, 'v': 0.6, 'w': 0.043, 'avoid': False, 'avoid_dir': 0.8, 'unmapped_cnt': 407}"
+    ],
+    "controller_output_omitted_lines": 554,
+    "wall_s": 32.1
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB54_a0_t2_test02",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 28.0444,
+    "collisions": 22,
+    "partners": [
+      "/World/arena_mover_00"
+    ],
+    "first_collision_t": 5.667,
+    "time_to_goal_s": null,
+    "sim_time_s": 11.667,
+    "runtime_error": null,
+    "wall_s": 32.1,
+    "dbg_lines": 634,
+    "test": 2
+  }
+}

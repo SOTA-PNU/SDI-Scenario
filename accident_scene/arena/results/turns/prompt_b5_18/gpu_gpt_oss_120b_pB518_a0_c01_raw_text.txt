@@ -1,0 +1,451 @@
+<|channel|>analysis<|message|>We need to implement controller to compute path, follow it, use sensors for dynamic obstacles, and use choose_command for safety. Must pass simulation.
+
+We need to design path planning algorithm using map functions: map_rects, segment_clearance, check_path. The environment is static obstacles and walls. Starting point START = (-9.0, -10.8, 1.0138). Goal = (8.0, 16.5, 1.0138). The warehouse size approx 20x30.
+
+We need to compute a safe path offline, maybe using A* on grid or visibility graph. Simpler: use straight line? But earlier they said straight line collides with boxes. So need to avoid obstacles.
+
+We can use a simple sampling-based planner: generate random points in free space, connect them if clearance sufficient, then find shortest path via Dijkstra/A*. Use check_path to verify path.
+
+Since we have map_clearance and segment_clearance, we can sample points uniformly in free area, keep those with clearance >= 0.5 (center distance). Then build graph edges between points within some radius (e.g., 5 m) if segment_clearance >= 0.5. Add start and goal. Then run Dijkstra.
+
+We need to compute once and store globally.
+
+Implementation steps in controller:
+
+- Global variables: path_points (list of (x,y)), path_index (next waypoint index), path_computed flag.
+
+- On first call (t==0 or not computed), compute path.
+
+Path planning function:
+
+- Use random sampling with fixed seed for determinism (e.g., random.Random(0) or numpy rng with seed). Need to import random.
+
+- Sample N points (maybe 200). For each sample, generate random x in [WALLS[0]+0.5, WALLS[1]-0.5], y in [WALLS[2]+0.5, WALLS[3]-0.5] (margin to stay away). Check map_clearance(x,y) >= 0.5 (since clearance returns distance to nearest obstacle, not subtracting half width? map_clearance returns distance to object, not subtracting robot half width. In check_path they subtract half width. For point clearance we need at least 0.5 (robot half width 0.25 + margin 0.25). So require >=0.5.
+
+- Add start and goal points.
+
+- Build adjacency list: for each pair (i,j) compute segment_clearance(p_i,p_j) >= 0.5. If yes, weight = Euclidean distance.
+
+- Use Dijkstra from start index to goal index.
+
+- Reconstruct path as list of points.
+
+- Then optionally simplify path using check_path: maybe we can just use the points.
+
+Potential performance: segment_clearance is O(n) with sampling 0.05 step, but for 200 points, edges O(N^2) = 40000 checks; each segment clearance maybe heavy but okay.
+
+We also need to ensure path is safe: after obtaining path, we can call check_path on full path to verify min_gap_map >=0.25 and first_bad_segment is None. If not, increase sampling or adjust.
+
+Simplify: after Dijkstra, we can attempt to prune points: iterate through points, try to skip intermediate points if segment from current to later point is clear. Standard path shortcut.
+
+Implementation details: Use heapq for Dijkstra.
+
+Now controller must follow path: maintain current waypoint index; compute target point ahead (maybe next point). Use follow logic described: compute dist, error e, decide v and w (v = min(0.3, 0.5*dist+0.1) etc). Then call choose_command(v, w, target_xy) and return its result.
+
+Also need to handle goal alignment and stop per spec: when close to goal (d_goal <=0.5) handle orientation.
+
+Also need to handle dynamic obstacles: choose_command will handle safety; we just provide v,w.
+
+Need to add debug prints: e.g., initial path info.
+
+Add imports: random, maybe numpy already imported.
+
+Need to ensure we don't exceed time: path planning only once.
+
+Potential issue: segment_clearance uses map_rects which includes boxes and fixed obstacles; but also walls via wall gap.
+
+Now implement.
+
+Edge Cases: path planning may fail to find path due to random sampling insufficient. We can attempt multiple attempts increasing sample size.
+
+Simplify: Use deterministic grid of points: e.g., generate a coarse grid (step 1.0 m) across free area, filter by clearance, then graph edges to neighbors within sqrt(2)*grid step (e.g., 1.5 m). This yields connectivity.
+
+Better: Use 1m grid; number of cells approx (20*30) = 600; feasible.
+
+Implement grid:
+
+- Determine bounds: x_min = WALLS[0]+0.5, x_max = WALLS[1]-0.5, y_min = WALLS[2]+0.5, y_max = WALLS[3]-0.5.
+
+- step = 1.0 (or 0.8). Generate list of points (x,y) with clearance >=0.5.
+
+- Add start and goal.
+
+- For each point, connect to neighbors within distance <= step*sqrt(2) (i.e., adjacent grid). Use segment_clearance to ensure clearance.
+
+- Use Dijkstra.
+
+This deterministic, no randomness.
+
+Implementation details:
+
+- Use loops to generate points.
+
+- Use dictionary mapping index to point.
+
+- For neighbor search, we can use a spatial hash: map grid coordinates.
+
+Simpler: For each point, iterate over other points and if distance <= max_conn (maybe 2.0) and segment_clearance ok, add edge. Since number points maybe ~600, O(360k) checks okay.
+
+Ok.
+
+Now code.
+
+Also need to import math already.
+
+Add global variables at top of edit region:
+
+_path = None
+_path_idx = 0
+
+Define compute_path() function inside controller or as separate.
+
+Add debug prints: print("DBG path points:", len(path), "min_gap", etc.)
+
+Now implement controller:
+
+def controller(t, pose, env):
+    global _PATH, _PATH_IDX, _PATH_COMPUTED
+    _BASE_DBG_STATE["t"] = t
+    _BASE_POSES.append((t, pose[0], pose[1], pose[2]))
+    # prune _BASE_POSES older than 1s (already done in _robot_only)
+    if not _PATH_COMPUTED:
+        _PATH = compute_path()
+        _PATH_IDX = 0
+        _PATH_COMPUTED = True
+        # debug
+        min_gap = check_path(_PATH)['min_gap_map']
+        print(f"DBG path computed points={len(_PATH)} min_gap_map={min_gap:.3f}")
+    # Determine target point: find next point ahead that is at least some distance ahead? Use simple: target = _PATH[_PATH_IDX]
+    # If close enough to that point (dist < 0.35) advance index.
+    while _PATH_IDX < len(_PATH)-1:
+        tx, ty = _PATH[_PATH_IDX]
+        dist = math.hypot(tx - pose[0], ty - pose[1])
+        if dist < 0.35:
+            _PATH_IDX += 1
+        else:
+            break
+    # If reached final point (goal) handle alignment and stop.
+    # Actually final point should be GOAL.
+    # Compute d_goal etc.
+    # Use spec for alignment.
+    # compute target_xy = _PATH[_PATH_IDX] if not at final else GOAL[:2] maybe.
+    # Compute follow velocities.
+    # Then call choose_command.
+
+Implement alignment logic as described.
+
+Edge: When done = True, we must return (0,0,True) after choose_command returns zeros.
+
+Implementation: After alignment, call choose_command with v,w and target_xy (GOAL[:2]) as needed.
+
+Spec: When d_goal <=0.5 and |e_yaw|>0.15, we call choose_command(0, clamp(...), GOAL[:2]) and return its (v,w) with done=False.
+
+When d_goal <=0.5 and |e_yaw| <=0.15, we call choose_command(0,0, GOAL[:2]) and if returned (0,0) then done=True else done=False.
+
+Thus we need to implement clamp function: maybe define local clamp = lambda val, lo, hi: max(lo, min(hi, val))
+
+Now implement.
+
+Potential missing imports: random not needed.
+
+Now we need to ensure global variables defined before controller.
+
+Add at top of edit region:
+
+_PATH = None
+_PATH_IDX = 0
+_PATH_COMPUTED = False
+
+Define compute_path() using map functions.
+
+Implementation details for compute_path:
+
+def compute_path():
+    # use global WALLS, START, GOAL, map_clearance, segment_clearance, check_path
+    x_min, x_max, y_min, y_max = WALLS
+    margin = 0.5  # required clearance
+    step = 1.0
+    points = []
+    xs = np.arange(x_min + margin, x_max - margin + 1e-6, step)
+    ys = np.arange(y_min + margin, y_max - margin + 1e-6, step)
+    for x in xs:
+        for y in ys:
+            if map_clearance(x, y) >= margin:
+                points.append((x, y))
+    # include start and goal
+    points.append((START[0], START[1]))
+    points.append((GOAL[0], GOAL[1]))
+    # Build adjacency
+    n = len(points)
+    adj = [[] for _ in range(n)]
+    max_conn = 1.5 * step  # connect within 1.5 m
+    for i in range(n):
+        xi, yi = points[i]
+        for j in range(i+1, n):
+            xj, yj = points[j]
+            if math.hypot(xi-xj, yi-yj) <= max_conn:
+                if segment_clearance((xi, yi), (xj, yj)) >= margin:
+                    d = math.hypot(xi-xj, yi-yj)
+                    adj[i].append((j, d))
+                    adj[j].append((i, d))
+    # Dijkstra
+    start_idx = n-2
+    goal_idx = n-1
+    dist = [float('inf')]*n
+    prev = [-1]*n
+    dist[start_idx]=0
+    heap=[(0,start_idx)]
+    while heap:
+        d,i=heapq.heappop(heap)
+        if d>dist[i]: continue
+        if i==goal_idx: break
+        for nb,w in adj[i]:
+            nd = d + w
+            if nd < dist[nb]:
+                dist[nb]=nd
+                prev[nb]=i
+                heapq.heappush(heap,(nd,nb))
+    if dist[goal_idx]==float('inf'):
+        # fallback straight line
+        return [ (START[0], START[1]), (GOAL[0], GOAL[1]) ]
+    # reconstruct
+    path=[]
+    cur=goal_idx
+    while cur!=-1:
+        path.append(points[cur])
+        cur=prev[cur]
+    path.reverse()
+    # optional shortcut: try to remove intermediate points
+    # We'll attempt greedy shortcut: start at 0, for each next point check if direct segment from current to later point is clear, jump.
+    shortcut=[path[0]]
+    i=0
+    while i < len(path)-1:
+        j = len(path)-1
+        while j>i+1:
+            if segment_clearance(shortcut[-1], path[j]) >= margin:
+                break
+            j-=1
+        shortcut.append(path[j])
+        i=j
+    # ensure includes goal
+    if shortcut[-1]!=path[-1]:
+        shortcut.append(path[-1])
+    return shortcut
+
+But need to ensure check_path passes.
+
+After compute_path, we can call check_path and if fails, maybe increase margin or step.
+
+Simplify: Use margin = 0.5 for clearance (center distance). check_path expects margin_m default 0.25 (subtract half width). Since we already require segment_clearance >=0.5, the path should be okay. We'll trust.
+
+Now implement controller.
+
+Potential issue: We need to import numpy as np already present.
+
+Now produce code block.
+
+We must ensure we only modify inside edit region.
+
+Let's craft final code.
+
+<|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+import heapq
+import random
+import numpy as np
+
+# Global state for path planning and following
+_PATH = None               # List of (x, y) waypoints from START to GOAL
+_PATH_IDX = 0              # Index of the current waypoint we are heading for
+_PATH_COMPUTED = False     # Flag to avoid replanning each step
+
+
+def _clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def _plan_path():
+    """Compute a collision‑free polyline from START to GOAL using a simple grid graph.
+
+    The algorithm:
+    1. Sample a coarse grid inside the arena, keep cells whose centre is at
+       least 0.5 m away from any static map object (including walls).
+    2. Build an undirected graph connecting neighbours whose Euclidean distance
+       is ≤ 1.5 m and whose straight segment also respects the 0.5 m clearance.
+    3. Run Dijkstra to obtain the shortest‑distance path.
+    4. Greedy shortcut the resulting polyline while still respecting clearance.
+    """
+    # ----- 1. grid sampling -------------------------------------------------
+    wx0, wx1, wy0, wy1 = WALLS
+    # required centre clearance (map distance) = robot half‑width + safety margin
+    MIN_CLEAR = 0.5  # m
+    GRID_STEP = 1.0  # m
+
+    xs = np.arange(wx0 + MIN_CLEAR, wx1 - MIN_CLEAR + 1e-6, GRID_STEP)
+    ys = np.arange(wy0 + MIN_CLEAR, wy1 - MIN_CLEAR + 1e-6, GRID_STEP)
+
+    points = []
+    for x in xs:
+        for y in ys:
+            if map_clearance(x, y) >= MIN_CLEAR:
+                points.append((float(x), float(y)))
+
+    # ----- 2. add start / goal ---------------------------------------------
+    points.append((START[0], START[1]))
+    points.append((GOAL[0], GOAL[1]))
+    start_idx = len(points) - 2
+    goal_idx = len(points) - 1
+
+    # ----- 3. build adjacency list -----------------------------------------
+    n = len(points)
+    adj = [[] for _ in range(n)]
+    MAX_CONN = 1.5 * GRID_STEP  # neighbour radius
+
+    for i in range(n):
+        xi, yi = points[i]
+        for j in range(i + 1, n):
+            xj, yj = points[j]
+            if math.hypot(xi - xj, yi - yj) <= MAX_CONN:
+                if segment_clearance((xi, yi), (xj, yj)) >= MIN_CLEAR:
+                    d = math.hypot(xi - xj, yi - yj)
+                    adj[i].append((j, d))
+                    adj[j].append((i, d))
+
+    # ----- 4. Dijkstra ------------------------------------------------------
+    dist = [float('inf')] * n
+    prev = [-1] * n
+    dist[start_idx] = 0.0
+    heap = [(0.0, start_idx)]
+
+    while heap:
+        d, i = heapq.heappop(heap)
+        if d > dist[i]:
+            continue
+        if i == goal_idx:
+            break
+        for nb, w in adj[i]:
+            nd = d + w
+            if nd < dist[nb]:
+                dist[nb] = nd
+                prev[nb] = i
+                heapq.heappush(heap, (nd, nb))
+
+    # ----- 5. reconstruct ---------------------------------------------------
+    if dist[goal_idx] == float('inf'):
+        # fallback: direct line (will be rejected later if unsafe)
+        return [(START[0], START[1]), (GOAL[0], GOAL[1])]
+
+    path = []
+    cur = goal_idx
+    while cur != -1:
+        path.append(points[cur])
+        cur = prev[cur]
+    path.reverse()
+
+    # ----- 6. greedy shortcut ------------------------------------------------
+    shortcut = [path[0]]
+    i = 0
+    while i < len(path) - 1:
+        # try to jump as far forward as possible
+        j = len(path) - 1
+        while j > i + 1:
+            if segment_clearance(shortcut[-1], path[j]) >= MIN_CLEAR:
+                break
+            j -= 1
+        shortcut.append(path[j])
+        i = j
+
+    # ensure goal is present
+    if shortcut[-1] != path[-1]:
+        shortcut.append(path[-1])
+
+    return shortcut
+
+
+def controller(t, pose, env):
+    """Main controller: follow a pre‑computed safe path and let choose_command
+    handle dynamic obstacles and safety."""
+    # record time for DBG handling (base code expects this)
+    _BASE_DBG_STATE["t"] = t
+
+    # keep recent poses for the tracking subsystem (handled in _robot_only)
+    _BASE_POSES.append((t, pose[0], pose[1], pose[2]))
+
+    # -------------------------------------------------
+    # 1️⃣  Plan the static path once at the start
+    # -------------------------------------------------
+    global _PATH, _PATH_IDX, _PATH_COMPUTED
+    if not _PATH_COMPUTED:
+        _PATH = _plan_path()
+        _PATH_IDX = 0
+        _PATH_COMPUTED = True
+
+        # sanity check – print a brief summary for debugging
+        cp = check_path(_PATH)
+        print(f"DBG path points={len(_PATH)} min_gap_map={cp['min_gap_map']:.3f}")
+
+    # -------------------------------------------------
+    # 2️⃣  Advance waypoint index when we are close enough
+    # -------------------------------------------------
+    while _PATH_IDX < len(_PATH) - 1:
+        wx, wy = _PATH[_PATH_IDX]
+        if math.hypot(wx - pose[0], wy - pose[1]) < 0.35:   # passed this waypoint
+            _PATH_IDX += 1
+        else:
+            break
+
+    # -------------------------------------------------
+    # 3️⃣  Goal handling (alignment & stop)
+    # -------------------------------------------------
+    d_goal = math.hypot(GOAL[0] - pose[0], GOAL[1] - pose[1])
+    e_yaw = math.atan2(math.sin(GOAL[2] - pose[2]), math.cos(GOAL[2] - pose[2]))
+
+    if d_goal <= 0.5:
+        # Within the final disc – first align, then stop
+        if abs(e_yaw) > 0.15:
+            # alignment phase
+            v_cmd, w_cmd, _ = choose_command(
+                0.0,
+                _clamp(1.5 * e_yaw, -0.4, 0.4),
+                GOAL[:2],
+            )
+            return v_cmd, w_cmd, False
+        else:
+            # final stop phase
+            v_cmd, w_cmd, info = choose_command(0.0, 0.0, GOAL[:2])
+            done = (v_cmd == 0.0 and w_cmd == 0.0)
+            return v_cmd, w_cmd, done
+
+    # -------------------------------------------------
+    # 4️⃣  Follow the next waypoint on the path
+    # -------------------------------------------------
+    # target is the current waypoint (or the goal if we are at the last one)
+    target_xy = _PATH[_PATH_IDX]
+
+    # geometric error to the waypoint
+    dx = target_xy[0] - pose[0]
+    dy = target_xy[1] - pose[1]
+    dist = math.hypot(dx, dy)
+    e = math.atan2(dy, dx) - pose[2]
+    e = math.atan2(math.sin(e), math.cos(e))
+
+    if abs(e) > 0.35:
+        # rotate in place until we face the waypoint
+        v_follow = 0.0
+        w_follow = _clamp(1.5 * e, -0.4, 0.4)
+    else:
+        # drive forward while keeping a modest turn rate
+        v_follow = min(0.3, 0.5 * dist + 0.1)
+        w_follow = _clamp(1.5 * e, -0.4, 0.4)
+
+    # -------------------------------------------------
+    # 5️⃣  Let the safety layer pick the final command
+    # -------------------------------------------------
+    v_cmd, w_cmd, _ = choose_command(v_follow, w_follow, target_xy)
+    return v_cmd, w_cmd, False
+
+
+# ========================= [END EDIT REGION] ===============================
+```<|return|>

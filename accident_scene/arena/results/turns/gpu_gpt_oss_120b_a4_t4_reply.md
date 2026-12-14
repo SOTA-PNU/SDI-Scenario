@@ -1,0 +1,168 @@
+```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+
+def _wrap_angle(angle):
+    """Wrap angle into the interval [-π, π]."""
+    while angle > math.pi:
+        angle -= 2.0 * math.pi
+    while angle < -math.pi:
+        angle += 2.0 * math.pi
+    return angle
+
+
+def _min_dist_in_range(scan, low, high):
+    """
+    Return the smallest distance reported by the scan for bearings in
+    [low, high].  If no beam falls in the interval, return the max range (6.0).
+    """
+    best = 6.0
+    for bearing, dist in scan:
+        if low <= bearing <= high and dist < best:
+            best = dist
+    return best
+
+
+def controller(t, pose, env):
+    """
+    Deterministic waypoint‑based controller.
+
+    The arena contains a large box (arena_box_06) that blocks a straight line
+    from the start to the goal.  The controller therefore follows a three‑step
+    plan:
+
+    1. Go to a waypoint on the **left** side of the box.
+    2. Move **above** the box.
+    3. Head for the final GOAL.
+
+    While travelling it applies a proportional heading controller and a
+    repulsive bias derived from the 180° ray‑scan to avoid any other obstacle.
+    An emergency stop is performed if something gets closer than CRITICAL_DIST.
+    """
+    # ----------------------------------------------------------------------
+    # Tunable constants (deterministic)
+    # ----------------------------------------------------------------------
+    MAX_SPEED = 1.0                # m/s
+    MAX_TURN = 1.0                 # rad/s
+    GOAL_KP = 1.5                  # proportional gain for heading to target
+    AVOID_KP = 3.0                 # gain for obstacle‑avoidance bias
+    SAFE_DIST = 1.2                # start reacting when an obstacle is < this (m)
+    CRITICAL_DIST = 0.6            # emergency stop distance (m)
+    FRONT_ANGLE = 0.2              # rad, half‑width of the “front” sector
+    WAYPOINT_TOL = 0.5             # m, distance to consider a waypoint reached
+
+    # ----------------------------------------------------------------------
+    # Geometry of the large box that blocks the direct path (arena_box_06)
+    # ----------------------------------------------------------------------
+    BOX06 = {
+        "x": 7.625,      # centre X
+        "y": 13.4,       # centre Y
+        "w": 3.25,       # width along X
+        "d": 1.0,        # depth along Y
+    }
+
+    # Waypoints (hard‑coded, deterministic)
+    MARGIN = 0.7                     # extra clearance from the box
+    wp_left = (BOX06["x"] - BOX06["w"] / 2 - MARGIN,
+               BOX06["y"])
+    wp_top = (wp_left[0],
+              BOX06["y"] + BOX06["d"] / 2 + MARGIN)
+
+    # ----------------------------------------------------------------------
+    # Persistent stage variable (0 → left, 1 → top, 2 → goal)
+    # ----------------------------------------------------------------------
+    if not hasattr(controller, "stage"):
+        controller.stage = 0
+
+    # ----------------------------------------------------------------------
+    # Choose current navigation target based on stage
+    # ----------------------------------------------------------------------
+    if controller.stage == 0:
+        target = wp_left
+        # Transition to stage 1 when we are close enough to the left waypoint
+        if math.hypot(pose[0] - wp_left[0], pose[1] - wp_left[1]) < WAYPOINT_TOL:
+            controller.stage = 1
+    if controller.stage == 1:
+        target = wp_top
+        # Transition to stage 2 after we have passed the top waypoint (y above it)
+        if pose[1] > wp_top[1] - 0.2:
+            controller.stage = 2
+    if controller.stage == 2:
+        target = GOAL[:2]   # (x, y) of the final goal
+
+    # ----------------------------------------------------------------------
+    # Pose and target vectors
+    # ----------------------------------------------------------------------
+    x, y, yaw = pose
+    goal_x, goal_y = target
+    dx = goal_x - x
+    dy = goal_y - y
+    dist_to_target = math.hypot(dx, dy)
+    bearing_to_target = math.atan2(dy, dx)          # world frame
+    heading_error = _wrap_angle(bearing_to_target - yaw)
+
+    # ----------------------------------------------------------------------
+    # Termination test (only when we are really aiming for the final goal)
+    # ----------------------------------------------------------------------
+    if (controller.stage == 2 and
+            dist_to_target <= MISSION["position_tolerance_m"] and
+            abs(_wrap_angle(GOAL[2] - yaw)) <= MISSION["yaw_tolerance_rad"]):
+        return 0.0, 0.0, True
+
+    # ----------------------------------------------------------------------
+    # Sensor processing (ray‑scan)
+    # ----------------------------------------------------------------------
+    scan = env.raycast_scan()
+
+    # Distances in three angular sectors – used for the “obstacle directly ahead” case
+    front_dist = _min_dist_in_range(scan, -FRONT_ANGLE, FRONT_ANGLE)
+    left_dist = _min_dist_in_range(scan, FRONT_ANGLE, math.pi)
+    right_dist = _min_dist_in_range(scan, -math.pi, -FRONT_ANGLE)
+
+    # ----------------------------------------------------------------------
+    # Obstacle avoidance
+    # ----------------------------------------------------------------------
+    if front_dist < SAFE_DIST:
+        # Something directly ahead – turn toward the side with more clearance.
+        turn = MAX_TURN if left_dist > right_dist else -MAX_TURN
+        speed = 0.0
+    else:
+        # Compute a smooth repulsive angular bias from all nearby obstacles.
+        avoidance_bias = 0.0
+        min_obstacle_dist = float("inf")
+        for bearing, dist in scan:
+            if dist >= 6.0:          # max_range → no hit on this beam
+                continue
+            if dist < min_obstacle_dist:
+                min_obstacle_dist = dist
+            if dist < SAFE_DIST:
+                # Inverse‑distance repulsion, pushing away from the obstacle.
+                repulse = (SAFE_DIST - dist) / SAFE_DIST
+                avoidance_bias += -repulse * bearing
+
+        # Combine goal heading and avoidance bias.
+        turn = GOAL_KP * heading_error + AVOID_KP * avoidance_bias
+        # Clamp turn rate.
+        turn = max(-MAX_TURN, min(MAX_TURN, turn))
+
+        # Speed modulation:
+        #   • Reduce speed when a large turn is required.
+        #   • Slow down as we approach the current waypoint/goal.
+        turn_factor = 1.0 - abs(turn) / (math.pi / 2)      # [0,1]
+        dist_factor = min(1.0, dist_to_target / 2.0)       # linear ramp within 2 m
+        speed = MAX_SPEED * turn_factor * dist_factor
+
+        # Emergency stop if an obstacle is too close.
+        if min_obstacle_dist < CRITICAL_DIST:
+            speed = 0.0
+
+    # ----------------------------------------------------------------------
+    # Return command
+    # ----------------------------------------------------------------------
+    return speed, turn, False
+
+
+# ========================= [END EDIT REGION] ===============================
+
+```
