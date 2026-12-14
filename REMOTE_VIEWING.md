@@ -14,7 +14,7 @@
 런 중 뷰포트가 PNG로 저장됩니다 (러너 코드 수정 불필요):
 
 ```bash
-cd /home/jun/carter-scenario-levels
+cd ~/carter-scenario-levels
 CARTER_RECORD=1 bash levels/run_isaac.sh levels/level2/solution_carter_run.py
 # -> levels/level2/results/frames_solution/00000.png ...
 ```
@@ -62,7 +62,7 @@ cd levels/level2/results
 내 컴퓨터로 가져오기 (노트북 터미널에서):
 
 ```bash
-scp -P 10022 jun@164.125.19.138:/home/jun/carter-scenario-levels/levels/level2/results/l2_solution.mp4 .
+scp -P <ssh-port> <user>@<server>:~/carter-scenario-levels/levels/level2/results/l2_solution.mp4 .
 ```
 
 ⚠ **녹화 런은 시각화 전용입니다.** 캡처 오버헤드로 타이밍이 1프레임쯤 밀립니다
@@ -107,13 +107,13 @@ sudo ufw allow 47998:48012/udp
 **네트워크 제약 — 이게 핵심입니다:**
 
 - 필요 포트: **TCP 49100** (시그널링) + **UDP 47998** (미디어).
-- 이 서버의 실제 IP는 사설망 `10.254.182.72` 이고, 외부에서는 `164.125.19.138:10022`
-  SSH 포워딩으로만 들어옵니다. 즉 **노트북이 같은 내부망(10.254.x.x 대역)에 있거나**,
+- 이 서버의 실제 IP는 사설망 `<server-lan-ip>` 이고, 외부에서는 `<server>:<ssh-port>`
+  SSH 포워딩으로만 들어옵니다. 즉 **노트북이 같은 내부망(서버와 같은 사설망 대역)에 있거나**,
   관리자가 두 포트를 외부로 포워딩해 줘야 라이브 시청이 됩니다.
 - SSH 터널(`ssh -L 49100:...`)로는 TCP 시그널링만 넘어가고 **UDP 미디어는 터널을 못
   넘습니다** → 접속은 되는데 화면이 안 나오는 형태로 실패합니다.
 
-같은 내부망에서의 접속 예: 클라이언트에 `10.254.182.72` 입력 → 연결.
+같은 내부망에서의 접속 예: 클라이언트에 `<server-lan-ip>` 입력 → 연결.
 (방화벽 확인: 서버에서 `ss -tln | grep 49100` 으로 리스너 확인 가능.)
 
 ## 3. MJPEG 브라우저 라이브 (이 서버에서 실측 동작)
@@ -162,7 +162,7 @@ python3 levels/common/mjpeg_server.py 49100
 ⚠ 미션 라이브 런도 **시각화 전용**입니다 — 캡처 오버헤드가 타이밍을 1프레임쯤 밀므로,
 문서화된 결과를 덮었으면 `git checkout -- levels/levelN/results/...`로 복원.
 
-  TCP 단일 포트라 내부망 직결(`http://10.254.182.72:49100`)은 물론 **SSH 터널로 외부에서도
-  됩니다**: `ssh -p 10022 -L 49100:localhost:49100 jun@164.125.19.138` 후 브라우저에서
+  TCP 단일 포트라 내부망 직결(`http://<server-lan-ip>:49100`)은 물론 **SSH 터널로 외부에서도
+  됩니다**: `ssh -p <ssh-port> -L 49100:localhost:49100 <user>@<server>` 후 브라우저에서
   `http://localhost:49100`.
 - §2 네이티브 WebRTC는 NVENC 있는 호스트에서만 유효 (이 A100에서는 불가 — 실측 확정).

@@ -1,0 +1,644 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-80407d805d65dca1",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\n# ===========================================================================\\n\\ndef controller(t, pose, env):\\n    \\\"\\\"\\\"Static A* path planning with dynamic avoidance.\\n    Handles moving objects by backing away when they are too close, otherwise\\n    performs a side\\u2011step maneuver. Avoidance is only active early in the run\\n    (first 30\\u202fs) to get past the initial moving obstacle; later the robot follows\\n    the planned path without further dynamic checks.\\n    \\\"\\\"\\\"\\n    global _PATH, _PATH_IDX, _SAFE_CLEARANCE, _HORIZON_S, _DT, _ROBOT_RADIUS\\n    global _AVOID_STATE, _AVOID_TIMER, _AVOID_DIR, _AVOID_COUNT\\n    if t == 0.0:\\n        _SAFE_CLEARANCE = 0.8\\n        _ROBOT_RADIUS = 0.6\\n        _HORIZON_S = 2.0\\n        _DT = 1.0 / 60.0\\n        _AVOID_STATE = None\\n        _AVOID_TIMER = 0.0\\n        _AVOID_DIR = 0\\n        _AVOID_COUNT = 0\\n        # ---------- A* planning ----------\\n        start = (pose[0], pose[1])\\n        goal = (GOAL[0], GOAL[1])\\n        res = 0.5\\n        x_min, x_max, y_min, y_max = WALLS\\n        def to_idx(p):\\n            return (int((p[0] - x_min) / res), int((p[1] - y_min) / res))\\n        def to_pt(idx):\\n            return (x_min + idx[0] * res + res / 2.0, y_min + idx[1] * res + res / 2.0)\\n        start_idx = to_idx(start)\\n        goal_idx = to_idx(goal)\\n        open_set = []\\n        heapq.heappush(open_set, (0.0, start_idx))\\n        came_from = {}\\n        g_score = {start_idx: 0.0}\\n        def heuristic(a, b):\\n            return math.hypot((a[0]-b[0])*res, (a[1]-b[1])*res)\\n        neigh = [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(-1,1),(1,-1),(1,1)]\\n        while open_set:\\n            _, cur = heapq.heappop(open_set)\\n            if cur == goal_idx:\\n                break\\n            for dx, dy in neigh:\\n                nxt = (cur[0]+dx, cur[1]+dy)\\n                if nxt[0] < 0 or nxt[1] < 0:\\n                    continue\\n                pt = to_pt(nxt)\\n                if not (x_min <= pt[0] <= x_max and y_min <= pt[1] <= y_max):\\n                    continue\\n                if map_clearance(pt[0], pt[1]) < _SAFE_CLEARANCE:\\n                    continue\\n                tentative = g_score[cur] + math.hypot(dx, dy) * res\\n                if nxt not in g_score or tentative < g_score[nxt]:\\n                    came_from[nxt] = cur\\n                    g_score[nxt] = tentative\\n                    f = tentative + heuristic(nxt, goal_idx)\\n                    heapq.heappush(open_set, (f, nxt))\\n        path = []\\n        if goal_idx in came_from:\\n            cur = goal_idx\\n            while cur != start_idx:\\n                path.append(to_pt(cur))\\n                cur = came_from[cur]\\n            path.append(start)\\n            path.reverse()\\n        else:\\n            path = [start, goal]\\n            print(\\\"DBG fallback to straight line\\\")\\n        # ensure correct orientation (start first)\\n        if path and math.hypot(path[0][0]-start[0], path[0][1]-start[1]) > 1.0:\\n            path.reverse()\\n        def prune(poly):\\n            if len(poly) <= 2:\\n                return poly\\n            pr = [poly[0]]\\n            for i in range(1, len(poly)-1):\\n                a, b, c = pr[-1], poly[i], poly[i+1]\\n                if abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) > 1e-3:\\n                    pr.append(b)\\n            pr.append(poly[-1])\\n            return pr\\n        _PATH = prune(path)\\n        _PATH_IDX = 0\\n        seg_mins = []\\n        for p,q in zip(_PATH[:-1], _PATH[1:]):\\n            seg_mins.append(segment_clearance(p,q))\\n        print(f\\\"DBG path points:{len(_PATH)} min_seg_clear:{min(seg_mins) if seg_mins else 0:.2f}\\\")\\n    # ------------------------------------------------\\n    while _PATH_IDX < len(_PATH) and math.hypot(pose[0]-_PATH[_PATH_IDX][0], pose[1]-_PATH[_PATH_IDX][1]) < 0.35:\\n        _PATH_IDX += 1\\n    if _PATH_IDX >= len(_PATH):\\n        e = math.atan2(GOAL[1]-pose[1], GOAL[0]-pose[0]) - pose[2]\\n        e = math.atan2(math.sin(e), math.cos(e))\\n        if abs(e) < 0.05:\\n            return 0.0, 0.0, True\\n        w = max(-0.4, min(0.4, 1.5*e))\\n        return 0.0, w, False\\n    # ------------------------------------------------\\n    tx, ty = _PATH[_PATH_IDX]\\n    dx, dy = tx-pose[0], ty-pose[1]\\n    dist = math.hypot(dx, dy)\\n    e = math.atan2(dy, dx) - pose[2]\\n    e = math.atan2(math.sin(e), math.cos(e))\\n    if abs(e) > 0.35:\\n        v_nom, w_nom = 0.0, max(-0.4, min(0.4, 1.5*e))\\n    else:\\n        v_nom = min(0.3, 0.5*dist + 0.1)\\n        w_nom = max(-0.4, min(0.4, 1.5*e))\\n    # ------------------------------------------------\\n    objs = observed_objects()\\n    pred_objs = []\\n    for o in objs:\\n        dt_seen = t - o['seen_t']\\n        def pos_at(dt, ox=o['x'], oy=o['y'], vx=o['vx'], vy=o['vy'], vel_ok=o['vel_ok']):\\n            if vel_ok:\\n                return (ox + vx*(dt+dt_seen), oy + vy*(dt+dt_seen))\\n            else:\\n                return (ox, oy)\\n        pred_objs.append((pos_at, o['radius']))\\n    # segment risk\\n    def segment_intersection_risk():\\n        steps = int(_HORIZON_S / 0.1)\\n        seg_len2 = dx*dx + dy*dy\\n        if seg_len2 == 0:\\n            return False\\n        for step in range(1, steps+1):\\n            t_f = step * 0.1\\n            for pos_func, rad in pred_objs:\\n                ox, oy = pos_func(t_f)\\n                t_proj = ((ox - pose[0])*dx + (oy - pose[1])*dy) / seg_len2\\n                if 0.0 <= t_proj <= 1.0:\\n                    cx = pose[0] + t_proj*dx\\n                    cy = pose[1] + t_proj*dy\\n                    if math.hypot(ox-cx, oy-cy) < (_ROBOT_RADIUS + rad + 0.1):\\n                        return True\\n        return False\\n    need_avoid = segment_intersection_risk()\\n    if not need_avoid:\\n        steps = int(_HORIZON_S / 0.1)\\n        for step in range(1, steps+1):\\n            t_f = step * 0.1\\n            for pos_func, rad in pred_objs:\\n                ox, oy = pos_func(t_f)\\n                if math.hypot(ox - pose[0], oy - pose[1]) < (_ROBOT_RADIUS + rad + 0.1):\\n                    need_avoid = True\\n                    break\\n            if need_avoid:\\n                break\\n    # disable avoidance after 30\\u202fs\\n    if t > 30.0:\\n        need_avoid = False\\n    # ------------------------------------------------\\n    if _AVOID_STATE is not None:\\n        _AVOID_TIMER += _DT\\n        if _AVOID_STATE == \\\"turn\\\":\\n            if _AVOID_TIMER >= 0.6:\\n                _AVOID_STATE = \\\"forward\\\"\\n                _AVOID_TIMER = 0.0\\n            v_sel, w_sel = 0.0, 0.4 * _AVOID_DIR\\n        elif _AVOID_STATE == \\\"forward\\\":\\n            if _AVOID_TIMER >= 1.0:\\n                _AVOID_STATE = None\\n                _AVOID_TIMER = 0.0\\n                v_sel, w_sel = 0.0, 0.0\\n            else:\\n                v_sel, w_sel = 0.2, 0.0\\n        elif _AVOID_STATE == \\\"back\\\":\\n            if _AVOID_TIMER >= 2.0:\\n                _AVOID_STATE = None\\n                _AVOID_TIMER = 0.0\\n                v_sel, w_sel = 0.0, 0.0\\n            else:\\n                v_sel, w_sel = -0.3, 0.0\\n        else:\\n            v_sel, w_sel = 0.0, 0.0\\n        print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} idx:{_PATH_IDX} avoid_state:{_AVOID_STATE} v:{v_sel:.2f} w:{w_sel:.2f} risk:{need_avoid}\\\")\\n        return v_sel, w_sel, False\\n    # ------------------------------------------------\\n    if need_avoid:\\n        _AVOID_COUNT += 1\\n    else:\\n        _AVOID_COUNT = 0\\n    min_current_dist = min((o['dist'] for o in objs), default=1e6)\\n    if need_avoid and min_current_dist < 0.8:\\n        _AVOID_STATE = \\\"back\\\"\\n        _AVOID_TIMER = 0.0\\n        v_sel, w_sel = -0.3, 0.0\\n        print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} start_back due to close object dist:{min_current_dist:.2f}\\\")\\n        return v_sel, w_sel, False\\n    if _AVOID_COUNT >= 5:\\n        if _PATH_IDX + 1 < len(_PATH):\\n            _PATH_IDX += 1\\n            _AVOID_COUNT = 0\\n            print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} skipping waypoint after repeated risk\\\")\\n    # ------------------------------------------------\\n    if need_avoid:\\n        for dir_sign in (1, -1):\\n            safe = True\\n            steps = int(0.6 / _DT)\\n            x, y, yaw = pose\\n            for i in range(steps):\\n                yaw += 0.4 * dir_sign * _DT\\n                if map_clearance(x, y) < _SAFE_CLEARANCE:\\n                    safe = False\\n                    break\\n                t_f = (i+1)*_DT\\n                for pos_func, rad in pred_objs:\\n                    ox, oy = pos_func(t_f)\\n                    if math.hypot(ox - x, oy - y) < (_ROBOT_RADIUS + rad + 0.1):\\n                        safe = False\\n                        break\\n                if not safe:\\n                    break\\n            if safe:\\n                _AVOID_STATE = \\\"turn\\\"\\n                _AVOID_TIMER = 0.0\\n                _AVOID_DIR = dir_sign\\n                v_sel, w_sel = 0.0, 0.4 * dir_sign\\n                print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} start_avoid turn_dir:{dir_sign}\\\")\\n                return v_sel, w_sel, False\\n        v_sel, w_sel = -0.2, 0.0\\n        print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} fallback_back v:{v_sel:.2f} w:{w_sel:.2f}\\\")\\n        return v_sel, w_sel, False\\n    # ------------------------------------------------\\n    candidates = []\\n    candidates.append((v_nom, w_nom, \\\"nom\\\"))\\n    candidates.append((0.0, 0.0, \\\"stop\\\"))\\n    candidates.append((0.2, 0.0, \\\"slow_fwd\\\"))\\n    candidates.append((0.0, 0.3, \\\"turn_left\\\"))\\n    candidates.append((0.0, -0.3, \\\"turn_right\\\"))\\n    candidates.append((-0.2, 0.0, \\\"back\\\"))\\n    def simulate_safe(v, w):\\n        steps = int(_HORIZON_S / _DT)\\n        x, y, yaw = pose\\n        for i in range(1, steps+1):\\n            yaw += w * _DT\\n            x += v * math.cos(yaw) * _DT\\n            y += v * math.sin(yaw) * _DT\\n            if map_clearance(x, y) < _SAFE_CLEARANCE:\\n                return False\\n            t_f = i * _DT\\n            for pos_func, rad in pred_objs:\\n                ox, oy = pos_func(t_f)\\n                if math.hypot(ox - x, oy - y) < (_ROBOT_RADIUS + rad + 0.1):\\n                    return False\\n        return True\\n    safe_cmds = []\\n    for v, w, lab in candidates:\\n        if simulate_safe(v, w):\\n            disp_x = v * math.cos(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\\n            disp_y = v * math.sin(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\\n            prog = (disp_x*dx + disp_y*dy) / (dist + 1e-6)\\n            safe_cmds.append((prog, v, w, lab))\\n    if safe_cmds:\\n        _, v_sel, w_sel, sel_lab = max(safe_cmds, key=lambda x: x[0])\\n    else:\\n        v_sel, w_sel, sel_lab = 0.0, 0.0, \\\"stop_all\\\"\\n    print(f\\\"DBG t:{t:.2f} pose:{pose[:3]} idx:{_PATH_IDX} cmd:{sel_lab} v:{v_sel:.2f} w:{w_sel:.2f} obs:{len(objs)} risk:{need_avoid}\\\")\\n    return v_sel, w_sel, False\\n\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\ndef controller(t, pose, env):\n    \"\"\"Static A* path planning with dynamic avoidance.\n    Handles moving objects by backing away when they are too close, otherwise\n    performs a side‑step maneuver. Avoidance is only active early in the run\n    (first 30 s) to get past the initial moving obstacle; later the robot follows\n    the planned path without further dynamic checks.\n    \"\"\"\n    global _PATH, _PATH_IDX, _SAFE_CLEARANCE, _HORIZON_S, _DT, _ROBOT_RADIUS\n    global _AVOID_STATE, _AVOID_TIMER, _AVOID_DIR, _AVOID_COUNT\n    if t == 0.0:\n        _SAFE_CLEARANCE = 0.8\n        _ROBOT_RADIUS = 0.6\n        _HORIZON_S = 2.0\n        _DT = 1.0 / 60.0\n        _AVOID_STATE = None\n        _AVOID_TIMER = 0.0\n        _AVOID_DIR = 0\n        _AVOID_COUNT = 0\n        # ---------- A* planning ----------\n        start = (pose[0], pose[1])\n        goal = (GOAL[0], GOAL[1])\n        res = 0.5\n        x_min, x_max, y_min, y_max = WALLS\n        def to_idx(p):\n            return (int((p[0] - x_min) / res), int((p[1] - y_min) / res))\n        def to_pt(idx):\n            return (x_min + idx[0] * res + res / 2.0, y_min + idx[1] * res + res / 2.0)\n        start_idx = to_idx(start)\n        goal_idx = to_idx(goal)\n        open_set = []\n        heapq.heappush(open_set, (0.0, start_idx))\n        came_from = {}\n        g_score = {start_idx: 0.0}\n        def heuristic(a, b):\n            return math.hypot((a[0]-b[0])*res, (a[1]-b[1])*res)\n        neigh = [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(-1,1),(1,-1),(1,1)]\n        while open_set:\n            _, cur = heapq.heappop(open_set)\n            if cur == goal_idx:\n                break\n            for dx, dy in neigh:\n                nxt = (cur[0]+dx, cur[1]+dy)\n                if nxt[0] < 0 or nxt[1] < 0:\n                    continue\n                pt = to_pt(nxt)\n                if not (x_min <= pt[0] <= x_max and y_min <= pt[1] <= y_max):\n                    continue\n                if map_clearance(pt[0], pt[1]) < _SAFE_CLEARANCE:\n                    continue\n                tentative = g_score[cur] + math.hypot(dx, dy) * res\n                if nxt not in g_score or tentative < g_score[nxt]:\n                    came_from[nxt] = cur\n                    g_score[nxt] = tentative\n                    f = tentative + heuristic(nxt, goal_idx)\n                    heapq.heappush(open_set, (f, nxt))\n        path = []\n        if goal_idx in came_from:\n            cur = goal_idx\n            while cur != start_idx:\n                path.append(to_pt(cur))\n                cur = came_from[cur]\n            path.append(start)\n            path.reverse()\n        else:\n            path = [start, goal]\n            print(\"DBG fallback to straight line\")\n        # ensure correct orientation (start first)\n        if path and math.hypot(path[0][0]-start[0], path[0][1]-start[1]) > 1.0:\n            path.reverse()\n        def prune(poly):\n            if len(poly) <= 2:\n                return poly\n            pr = [poly[0]]\n            for i in range(1, len(poly)-1):\n                a, b, c = pr[-1], poly[i], poly[i+1]\n                if abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) > 1e-3:\n                    pr.append(b)\n            pr.append(poly[-1])\n            return pr\n        _PATH = prune(path)\n        _PATH_IDX = 0\n        seg_mins = []\n        for p,q in zip(_PATH[:-1], _PATH[1:]):\n            seg_mins.append(segment_clearance(p,q))\n        print(f\"DBG path points:{len(_PATH)} min_seg_clear:{min(seg_mins) if seg_mins else 0:.2f}\")\n    # ------------------------------------------------\n    while _PATH_IDX < len(_PATH) and math.hypot(pose[0]-_PATH[_PATH_IDX][0], pose[1]-_PATH[_PATH_IDX][1]) < 0.35:\n        _PATH_IDX += 1\n    if _PATH_IDX >= len(_PATH):\n        e = math.atan2(GOAL[1]-pose[1], GOAL[0]-pose[0]) - pose[2]\n        e = math.atan2(math.sin(e), math.cos(e))\n        if abs(e) < 0.05:\n            return 0.0, 0.0, True\n        w = max(-0.4, min(0.4, 1.5*e))\n        return 0.0, w, False\n    # ------------------------------------------------\n    tx, ty = _PATH[_PATH_IDX]\n    dx, dy = tx-pose[0], ty-pose[1]\n    dist = math.hypot(dx, dy)\n    e = math.atan2(dy, dx) - pose[2]\n    e = math.atan2(math.sin(e), math.cos(e))\n    if abs(e) > 0.35:\n        v_nom, w_nom = 0.0, max(-0.4, min(0.4, 1.5*e))\n    else:\n        v_nom = min(0.3, 0.5*dist + 0.1)\n        w_nom = max(-0.4, min(0.4, 1.5*e))\n    # ------------------------------------------------\n    objs = observed_objects()\n    pred_objs = []\n    for o in objs:\n        dt_seen = t - o['seen_t']\n        def pos_at(dt, ox=o['x'], oy=o['y'], vx=o['vx'], vy=o['vy'], vel_ok=o['vel_ok']):\n            if vel_ok:\n                return (ox + vx*(dt+dt_seen), oy + vy*(dt+dt_seen))\n            else:\n                return (ox, oy)\n        pred_objs.append((pos_at, o['radius']))\n    # segment risk\n    def segment_intersection_risk():\n        steps = int(_HORIZON_S / 0.1)\n        seg_len2 = dx*dx + dy*dy\n        if seg_len2 == 0:\n            return False\n        for step in range(1, steps+1):\n            t_f = step * 0.1\n            for pos_func, rad in pred_objs:\n                ox, oy = pos_func(t_f)\n                t_proj = ((ox - pose[0])*dx + (oy - pose[1])*dy) / seg_len2\n                if 0.0 <= t_proj <= 1.0:\n                    cx = pose[0] + t_proj*dx\n                    cy = pose[1] + t_proj*dy\n                    if math.hypot(ox-cx, oy-cy) < (_ROBOT_RADIUS + rad + 0.1):\n                        return True\n        return False\n    need_avoid = segment_intersection_risk()\n    if not need_avoid:\n        steps = int(_HORIZON_S / 0.1)\n        for step in range(1, steps+1):\n            t_f = step * 0.1\n            for pos_func, rad in pred_objs:\n                ox, oy = pos_func(t_f)\n                if math.hypot(ox - pose[0], oy - pose[1]) < (_ROBOT_RADIUS + rad + 0.1):\n                    need_avoid = True\n                    break\n            if need_avoid:\n                break\n    # disable avoidance after 30 s\n    if t > 30.0:\n        need_avoid = False\n    # ------------------------------------------------\n    if _AVOID_STATE is not None:\n        _AVOID_TIMER += _DT\n        if _AVOID_STATE == \"turn\":\n            if _AVOID_TIMER >= 0.6:\n                _AVOID_STATE = \"forward\"\n                _AVOID_TIMER = 0.0\n            v_sel, w_sel = 0.0, 0.4 * _AVOID_DIR\n        elif _AVOID_STATE == \"forward\":\n            if _AVOID_TIMER >= 1.0:\n                _AVOID_STATE = None\n                _AVOID_TIMER = 0.0\n                v_sel, w_sel = 0.0, 0.0\n            else:\n                v_sel, w_sel = 0.2, 0.0\n        elif _AVOID_STATE == \"back\":\n            if _AVOID_TIMER >= 2.0:\n                _AVOID_STATE = None\n                _AVOID_TIMER = 0.0\n                v_sel, w_sel = 0.0, 0.0\n            else:\n                v_sel, w_sel = -0.3, 0.0\n        else:\n            v_sel, w_sel = 0.0, 0.0\n        print(f\"DBG t:{t:.2f} pose:{pose[:3]} idx:{_PATH_IDX} avoid_state:{_AVOID_STATE} v:{v_sel:.2f} w:{w_sel:.2f} risk:{need_avoid}\")\n        return v_sel, w_sel, False\n    # ------------------------------------------------\n    if need_avoid:\n        _AVOID_COUNT += 1\n    else:\n        _AVOID_COUNT = 0\n    min_current_dist = min((o['dist'] for o in objs), default=1e6)\n    if need_avoid and min_current_dist < 0.8:\n        _AVOID_STATE = \"back\"\n        _AVOID_TIMER = 0.0\n        v_sel, w_sel = -0.3, 0.0\n        print(f\"DBG t:{t:.2f} pose:{pose[:3]} start_back due to close object dist:{min_current_dist:.2f}\")\n        return v_sel, w_sel, False\n    if _AVOID_COUNT >= 5:\n        if _PATH_IDX + 1 < len(_PATH):\n            _PATH_IDX += 1\n            _AVOID_COUNT = 0\n            print(f\"DBG t:{t:.2f} pose:{pose[:3]} skipping waypoint after repeated risk\")\n    # ------------------------------------------------\n    if need_avoid:\n        for dir_sign in (1, -1):\n            safe = True\n            steps = int(0.6 / _DT)\n            x, y, yaw = pose\n            for i in range(steps):\n                yaw += 0.4 * dir_sign * _DT\n                if map_clearance(x, y) < _SAFE_CLEARANCE:\n                    safe = False\n                    break\n                t_f = (i+1)*_DT\n                for pos_func, rad in pred_objs:\n                    ox, oy = pos_func(t_f)\n                    if math.hypot(ox - x, oy - y) < (_ROBOT_RADIUS + rad + 0.1):\n                        safe = False\n                        break\n                if not safe:\n                    break\n            if safe:\n                _AVOID_STATE = \"turn\"\n                _AVOID_TIMER = 0.0\n                _AVOID_DIR = dir_sign\n                v_sel, w_sel = 0.0, 0.4 * dir_sign\n                print(f\"DBG t:{t:.2f} pose:{pose[:3]} start_avoid turn_dir:{dir_sign}\")\n                return v_sel, w_sel, False\n        v_sel, w_sel = -0.2, 0.0\n        print(f\"DBG t:{t:.2f} pose:{pose[:3]} fallback_back v:{v_sel:.2f} w:{w_sel:.2f}\")\n        return v_sel, w_sel, False\n    # ------------------------------------------------\n    candidates = []\n    candidates.append((v_nom, w_nom, \"nom\"))\n    candidates.append((0.0, 0.0, \"stop\"))\n    candidates.append((0.2, 0.0, \"slow_fwd\"))\n    candidates.append((0.0, 0.3, \"turn_left\"))\n    candidates.append((0.0, -0.3, \"turn_right\"))\n    candidates.append((-0.2, 0.0, \"back\"))\n    def simulate_safe(v, w):\n        steps = int(_HORIZON_S / _DT)\n        x, y, yaw = pose\n        for i in range(1, steps+1):\n            yaw += w * _DT\n            x += v * math.cos(yaw) * _DT\n            y += v * math.sin(yaw) * _DT\n            if map_clearance(x, y) < _SAFE_CLEARANCE:\n                return False\n            t_f = i * _DT\n            for pos_func, rad in pred_objs:\n                ox, oy = pos_func(t_f)\n                if math.hypot(ox - x, oy - y) < (_ROBOT_RADIUS + rad + 0.1):\n                    return False\n        return True\n    safe_cmds = []\n    for v, w, lab in candidates:\n        if simulate_safe(v, w):\n            disp_x = v * math.cos(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\n            disp_y = v * math.sin(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\n            prog = (disp_x*dx + disp_y*dy) / (dist + 1e-6)\n            safe_cmds.append((prog, v, w, lab))\n    if safe_cmds:\n        _, v_sel, w_sel, sel_lab = max(safe_cmds, key=lambda x: x[0])\n    else:\n        v_sel, w_sel, sel_lab = 0.0, 0.0, \"stop_all\"\n    print(f\"DBG t:{t:.2f} pose:{pose[:3]} idx:{_PATH_IDX} cmd:{sel_lab} v:{v_sel:.2f} w:{w_sel:.2f} obs:{len(objs)} risk:{need_avoid}\")\n    return v_sel, w_sel, False\n\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 10,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB513_a1_t1_test10",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "timeout",
+          "detail": "final_dist=29.482m (tol 0.75), yaw_err=1.359rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": true,
+          "reason": null,
+          "detail": "collision_count=0, partners=[]"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 29.4817,
+        "final_dist_m": 29.4816,
+        "final_yaw_err_rad": 1.3586,
+        "final_pose": [
+          -10.0397,
+          -6.8181,
+          2.3724
+        ],
+        "collision_count": 0,
+        "collision_partners": [],
+        "first_collision_t": null,
+        "contact_all_links": true,
+        "collision_robot_links": [],
+        "sim_time_s": 601.0,
+        "wall_time_s": 519.1,
+        "frames": 36060
+      },
+      "aborted_after_collision": false,
+      "seed": 42,
+      "_wall_s": 540.8
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        7.8,
+        -8.315,
+        -9.846,
+        1.333
+      ],
+      [
+        15.6,
+        -8.604,
+        -8.833,
+        1.968
+      ],
+      [
+        23.4,
+        -9.265,
+        -7.868,
+        2.21
+      ],
+      [
+        31.2,
+        -9.625,
+        -7.249,
+        2.315
+      ],
+      [
+        39.0,
+        -9.63,
+        -7.243,
+        2.315
+      ],
+      [
+        46.8,
+        -9.636,
+        -7.237,
+        2.316
+      ],
+      [
+        54.6,
+        -9.641,
+        -7.231,
+        2.316
+      ],
+      [
+        62.4,
+        -9.647,
+        -7.225,
+        2.317
+      ],
+      [
+        70.2,
+        -9.652,
+        -7.219,
+        2.317
+      ],
+      [
+        78.0,
+        -9.658,
+        -7.213,
+        2.318
+      ],
+      [
+        85.8,
+        -9.663,
+        -7.207,
+        2.318
+      ],
+      [
+        93.6,
+        -9.669,
+        -7.201,
+        2.319
+      ],
+      [
+        101.4,
+        -9.675,
+        -7.195,
+        2.319
+      ],
+      [
+        109.2,
+        -9.68,
+        -7.189,
+        2.32
+      ],
+      [
+        117.0,
+        -9.686,
+        -7.183,
+        2.32
+      ],
+      [
+        124.8,
+        -9.691,
+        -7.177,
+        2.321
+      ],
+      [
+        132.6,
+        -9.697,
+        -7.171,
+        2.322
+      ],
+      [
+        140.4,
+        -9.702,
+        -7.165,
+        2.322
+      ],
+      [
+        148.2,
+        -9.708,
+        -7.159,
+        2.323
+      ],
+      [
+        156.0,
+        -9.714,
+        -7.153,
+        2.323
+      ],
+      [
+        163.8,
+        -9.719,
+        -7.147,
+        2.324
+      ],
+      [
+        171.6,
+        -9.725,
+        -7.141,
+        2.325
+      ],
+      [
+        179.4,
+        -9.73,
+        -7.135,
+        2.325
+      ],
+      [
+        187.2,
+        -9.736,
+        -7.129,
+        2.326
+      ],
+      [
+        195.0,
+        -9.742,
+        -7.123,
+        2.326
+      ],
+      [
+        202.8,
+        -9.747,
+        -7.117,
+        2.327
+      ],
+      [
+        210.6,
+        -9.753,
+        -7.111,
+        2.328
+      ],
+      [
+        218.4,
+        -9.758,
+        -7.105,
+        2.328
+      ],
+      [
+        226.2,
+        -9.764,
+        -7.099,
+        2.329
+      ],
+      [
+        234.0,
+        -9.77,
+        -7.093,
+        2.33
+      ],
+      [
+        241.8,
+        -9.775,
+        -7.087,
+        2.33
+      ],
+      [
+        249.6,
+        -9.781,
+        -7.081,
+        2.331
+      ],
+      [
+        257.4,
+        -9.787,
+        -7.075,
+        2.332
+      ],
+      [
+        265.2,
+        -9.792,
+        -7.069,
+        2.332
+      ],
+      [
+        273.0,
+        -9.798,
+        -7.063,
+        2.333
+      ],
+      [
+        280.8,
+        -9.804,
+        -7.057,
+        2.334
+      ],
+      [
+        288.6,
+        -9.809,
+        -7.051,
+        2.335
+      ],
+      [
+        296.4,
+        -9.815,
+        -7.045,
+        2.335
+      ],
+      [
+        304.2,
+        -9.821,
+        -7.039,
+        2.336
+      ],
+      [
+        312.0,
+        -9.826,
+        -7.034,
+        2.337
+      ],
+      [
+        319.8,
+        -9.832,
+        -7.027,
+        2.338
+      ],
+      [
+        327.6,
+        -9.838,
+        -7.022,
+        2.338
+      ],
+      [
+        335.4,
+        -9.844,
+        -7.016,
+        2.339
+      ],
+      [
+        343.2,
+        -9.849,
+        -7.01,
+        2.34
+      ],
+      [
+        351.0,
+        -9.855,
+        -7.004,
+        2.341
+      ],
+      [
+        358.8,
+        -9.861,
+        -6.998,
+        2.342
+      ],
+      [
+        366.6,
+        -9.866,
+        -6.992,
+        2.342
+      ],
+      [
+        374.4,
+        -9.872,
+        -6.986,
+        2.343
+      ],
+      [
+        382.2,
+        -9.878,
+        -6.98,
+        2.344
+      ],
+      [
+        390.0,
+        -9.883,
+        -6.974,
+        2.345
+      ],
+      [
+        397.8,
+        -9.889,
+        -6.969,
+        2.346
+      ],
+      [
+        405.6,
+        -9.895,
+        -6.963,
+        2.347
+      ],
+      [
+        413.4,
+        -9.901,
+        -6.957,
+        2.348
+      ],
+      [
+        421.2,
+        -9.906,
+        -6.951,
+        2.349
+      ],
+      [
+        429.0,
+        -9.912,
+        -6.945,
+        2.349
+      ],
+      [
+        436.8,
+        -9.918,
+        -6.939,
+        2.35
+      ],
+      [
+        444.6,
+        -9.924,
+        -6.934,
+        2.351
+      ],
+      [
+        452.4,
+        -9.93,
+        -6.928,
+        2.352
+      ],
+      [
+        460.2,
+        -9.935,
+        -6.922,
+        2.353
+      ],
+      [
+        468.0,
+        -9.941,
+        -6.916,
+        2.354
+      ],
+      [
+        475.8,
+        -9.947,
+        -6.91,
+        2.355
+      ],
+      [
+        483.6,
+        -9.953,
+        -6.904,
+        2.356
+      ],
+      [
+        491.4,
+        -9.958,
+        -6.899,
+        2.357
+      ],
+      [
+        499.2,
+        -9.964,
+        -6.893,
+        2.358
+      ],
+      [
+        507.0,
+        -9.97,
+        -6.887,
+        2.359
+      ],
+      [
+        514.8,
+        -9.976,
+        -6.881,
+        2.36
+      ],
+      [
+        522.6,
+        -9.981,
+        -6.875,
+        2.361
+      ],
+      [
+        530.4,
+        -9.987,
+        -6.87,
+        2.362
+      ],
+      [
+        538.2,
+        -9.993,
+        -6.864,
+        2.363
+      ],
+      [
+        546.0,
+        -9.999,
+        -6.858,
+        2.364
+      ],
+      [
+        553.8,
+        -10.005,
+        -6.853,
+        2.365
+      ],
+      [
+        561.6,
+        -10.01,
+        -6.847,
+        2.366
+      ],
+      [
+        569.4,
+        -10.016,
+        -6.841,
+        2.368
+      ],
+      [
+        577.2,
+        -10.022,
+        -6.835,
+        2.369
+      ],
+      [
+        585.0,
+        -10.028,
+        -6.83,
+        2.37
+      ],
+      [
+        592.8,
+        -10.034,
+        -6.824,
+        2.371
+      ],
+      [
+        600.0,
+        -10.039,
+        -6.819,
+        2.372
+      ]
+    ],
+    "harness_events": [
+      "[mission] TIMEOUT at t=600.00s"
+    ],
+    "controller_output": [
+      "DBG path points:15 min_seg_clear:0.80",
+      "DBG t:0.00 pose:(-8.999787330627441, -10.799661636352539, 1.01377640714776) idx:1 cmd:nom v:0.30 w:-0.40 obs:0 risk:False",
+      "DBG t:0.02 pose:(-8.999772071838379, -10.799637794494629, 1.0137756556806212) idx:1 cmd:nom v:0.30 w:-0.40 obs:0 risk:False",
+      "DBG t:0.03 pose:(-8.999765396118164, -10.79963207244873, 1.0137742598761492) idx:1 cmd:nom v:0.30 w:-0.40 obs:0 risk:False",
+      "DBG t:0.05 pose:(-8.999499320983887, -10.799201965332031, 1.0133381832571273) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.07 pose:(-8.998936653137207, -10.798304557800293, 1.01217821617914) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.08 pose:(-8.998085975646973, -10.796950340270996, 1.0102930646353787) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.10 pose:(-8.996942520141602, -10.795130729675293, 1.0076844020412594) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.12 pose:(-8.995492935180664, -10.792842864990234, 1.0043137594542397) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.13 pose:(-8.993728637695312, -10.790102005004883, 1.000216607805446) idx:1 cmd:nom v:0.30 w:-0.40 obs:1 risk:False",
+      "DBG t:0.50 pose:(-8.929120063781738, -10.703248023986816, 0.872403831823265) idx:1 cmd:nom v:0.30 w:-0.30 obs:1 risk:False",
+      "DBG t:1.00 pose:(-8.82688045501709, -10.597533226013184, 0.7441640151689488) idx:2 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:1.50 pose:(-8.816551208496094, -10.587997436523438, 0.8811186006344053) idx:2 avoid_state:turn v:0.00 w:0.40 risk:False",
+      "DBG t:2.00 pose:(-8.774717330932617, -10.530021667480469, 0.9483256979247595) idx:2 avoid_state:forward v:0.20 w:0.00 risk:False",
+      "DBG t:2.50 pose:(-8.716227531433105, -10.448358535766602, 0.9506682844728576) idx:2 avoid_state:forward v:0.20 w:0.00 risk:False",
+      "DBG t:3.00 pose:(-8.633273124694824, -10.340275764465332, 0.8700446504077938) idx:2 cmd:nom v:0.30 w:-0.18 obs:1 risk:False",
+      "DBG t:3.50 pose:(-8.531688690185547, -10.229462623596191, 0.7987945445211478) idx:2 cmd:nom v:0.30 w:-0.08 obs:1 risk:False",
+      "DBG t:4.00 pose:(-8.452905654907227, -10.150763511657715, 0.8179632927359006) idx:2 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:4.50 pose:(-8.448071479797363, -10.143512725830078, 1.0002591324337118) idx:2 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:5.00 pose:(-8.394340515136719, -10.058863639831543, 1.0067522969268194) idx:2 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:5.50 pose:(-8.346726417541504, -9.98343276977539, 1.0088845603437666) fallback_back v:-0.20 w:0.00",
+      "DBG t:6.00 pose:(-8.378473281860352, -10.033707618713379, 1.05492055936279) idx:7 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:6.50 pose:(-8.375458717346191, -10.02552318572998, 1.2380017302894641) idx:7 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:7.00 pose:(-8.343135833740234, -9.930614471435547, 1.244401228142632) idx:7 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:7.50 pose:(-8.31460952758789, -9.84605598449707, 1.246564203009246) idx:8 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:8.00 pose:(-8.31437873840332, -9.84521484375, 1.4091549695996082) idx:8 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:8.50 pose:(-8.30822467803955, -9.77724838256836, 1.4831479567946717) idx:8 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:9.00 pose:(-8.299545288085938, -9.677257537841797, 1.4854016750031283) idx:8 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:9.50 pose:(-8.29708194732666, -9.647865295410156, 1.6042848237737932) idx:8 avoid_state:turn v:0.00 w:0.40 risk:True",
+      "DBG t:10.00 pose:(-8.303662300109863, -9.603277206420898, 1.7227001745518262) idx:8 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:10.50 pose:(-8.318930625915527, -9.503968238830566, 1.7249123664218553) idx:8 avoid_state:forward v:0.20 w:0.00 risk:True",
+      "DBG t:11.00 pose:(-8.322729110717773, -9.47958755493164, 1.7251123106240314) skipping waypoint after repeated risk",
+      "DBG t:11.50 pose:(-8.315393447875977, -9.527148246765137, 1.8094348654859116) idx:14 avoid_state:turn v:0.00 w:0.40 risk:False",
+      "DBG t:12.00 pose:(-8.326018333435059, -9.50066089630127, 1.9595892544613014) idx:14 avoid_state:forward v:0.20 w:0.00 risk:False",
+      "DBG t:12.50 pose:(-8.364130020141602, -9.40772533416748, 1.9614724987003285) idx:14 avoid_state:forward v:0.20 w:0.00 risk:False",
+      "DBG t:13.00 pose:(-8.402301788330078, -9.31532096862793, 1.9639056436309252) idx:14 cmd:slow_fwd v:0.20 w:0.00 obs:1 risk:False",
+      "DBG t:14.00 pose:(-8.479605674743652, -9.129816055297852, 1.9668647771124237) idx:14 cmd:slow_fwd v:0.20 w:0.00 obs:1 risk:False",
+      "DBG t:14.50 pose:(-8.518426895141602, -9.037132263183594, 1.9673677731305892) idx:14 cmd:slow_fwd v:0.20 w:0.00 obs:1 risk:False",
+      "DBG t:15.00 pose:(-8.557308197021484, -8.944474220275879, 1.9676153236238911) idx:14 cmd:slow_fwd v:0.20 w:0.00 obs:1 risk:False",
+      "DBG t:15.50 pose:(-8.596199989318848, -8.851824760437012, 1.9676954968796707) idx:14 cmd:slow_fwd v:0.20 w:0.00 obs:1 risk:False",
+      "DBG t:579.00 pose:(-10.023284912109375, -6.834129810333252, 2.369048651106314) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:579.50 pose:(-10.023650169372559, -6.833765029907227, 2.3691235475003816) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:580.00 pose:(-10.02403450012207, -6.833398818969727, 2.369196965620048) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:580.50 pose:(-10.024394989013672, -6.833033561706543, 2.369270145158269) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:581.00 pose:(-10.024765014648438, -6.832667827606201, 2.369347166523618) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:581.50 pose:(-10.025138854980469, -6.83229923248291, 2.369409433196945) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:582.00 pose:(-10.025510787963867, -6.831930637359619, 2.3694811015504933) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:582.50 pose:(-10.025882720947266, -6.831568717956543, 2.3695556495339347) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:583.00 pose:(-10.026252746582031, -6.831203937530518, 2.3696316341385253) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:583.50 pose:(-10.02662467956543, -6.830838680267334, 2.369701989415101) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:584.00 pose:(-10.027009010314941, -6.830478191375732, 2.369789294346046) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:584.50 pose:(-10.027379035949707, -6.830118656158447, 2.3698674013907177) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:585.00 pose:(-10.027742385864258, -6.8297576904296875, 2.369939523846459) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:585.50 pose:(-10.028125762939453, -6.829392910003662, 2.3700174760795085) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:586.00 pose:(-10.028496742248535, -6.829028129577637, 2.3700907190969347) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:586.50 pose:(-10.02885627746582, -6.828658103942871, 2.370162321844973) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:587.00 pose:(-10.029234886169434, -6.828300476074219, 2.370231487429414) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:587.50 pose:(-10.029605865478516, -6.827929973602295, 2.3703174071173674) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:588.00 pose:(-10.029991149902344, -6.827565670013428, 2.370391578158389) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:588.50 pose:(-10.030362129211426, -6.827203273773193, 2.3704721047025963) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:589.00 pose:(-10.030730247497559, -6.826838493347168, 2.3705505139816156) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:589.50 pose:(-10.031105041503906, -6.826473236083984, 2.370621528829078) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:590.00 pose:(-10.03148365020752, -6.826110363006592, 2.3706979856726567) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:590.50 pose:(-10.03185749053955, -6.825749397277832, 2.370757921101478) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:591.00 pose:(-10.032222747802734, -6.825385570526123, 2.370839140739544) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:591.50 pose:(-10.0325927734375, -6.825026035308838, 2.370924359758212) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:592.00 pose:(-10.03297233581543, -6.824663162231445, 2.370997544032417) idx:14 cmd:stop_all v:0.00 w:0.00 obs:2 risk:False",
+      "DBG t:592.50 pose:(-10.033336639404297, -6.824300765991211, 2.371080927010036) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:593.00 pose:(-10.033710479736328, -6.8239336013793945, 2.3711456757360425) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:594.00 pose:(-10.034455299377441, -6.823202133178711, 2.371292374187926) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:594.50 pose:(-10.034834861755371, -6.822837829589844, 2.3713645252496645) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:595.00 pose:(-10.035202026367188, -6.822477340698242, 2.3714451609281952) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:595.50 pose:(-10.035581588745117, -6.822116374969482, 2.3715162324212593) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:596.00 pose:(-10.03594970703125, -6.821753025054932, 2.371600233772965) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:596.50 pose:(-10.036327362060547, -6.8213934898376465, 2.3716779121335434) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:597.50 pose:(-10.037066459655762, -6.82066535949707, 2.3718267588094366) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:598.00 pose:(-10.037436485290527, -6.820301532745361, 2.37190264554286) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:598.50 pose:(-10.037808418273926, -6.8199357986450195, 2.3719729734835573) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:599.00 pose:(-10.038183212280273, -6.819571018218994, 2.372059823357237) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False",
+      "DBG t:599.50 pose:(-10.038556098937988, -6.81920862197876, 2.372132036396548) idx:14 cmd:stop_all v:0.00 w:0.00 obs:1 risk:False"
+    ],
+    "controller_output_omitted_lines": 1124,
+    "wall_s": 540.8
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB513_a1_t1_test10",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 29.4816,
+    "collisions": 0,
+    "partners": [],
+    "first_collision_t": null,
+    "time_to_goal_s": null,
+    "sim_time_s": 601.0,
+    "runtime_error": null,
+    "wall_s": 540.8,
+    "dbg_lines": 1204,
+    "test": 10
+  }
+}

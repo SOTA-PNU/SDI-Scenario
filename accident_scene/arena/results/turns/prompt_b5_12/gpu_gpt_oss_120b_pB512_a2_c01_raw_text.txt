@@ -1,0 +1,57 @@
+<|channel|>analysis<|message|>We need to produce code for controller that plans path using map_rects, segment_clearance, etc., and uses sensors to detect dynamic obstacles and wait.
+
+We must first run a test to see if naive approach passes. Probably not, need to implement.
+
+We need to produce only [EDIT REGION] block. Let's craft a controller that on first call computes a path using A* on grid or sampling. Simpler: use straight line if clearance > 0.5? But moving obstacles require wait.
+
+Simplify: use pure waypoint following as given, but also incorporate sensor detection: if any unmapped point within some distance ahead (say within 0.8 m) then stop (v=0) and wait until cleared.
+
+Also need to avoid static obstacles: compute path using A* on coarse grid (e.g., 0.5 m resolution). Use map_clearance to ensure clearance > 0.5.
+
+Implement global variables: path (list of waypoints), current index.
+
+Algorithm: on first call (t==0) compute path via A* from START to GOAL on grid. Use 8-connectivity. Node positions are (i,j) corresponding to world coordinates: x = min_x + i*res, y = min_y + j*res. Use WALLS for bounds.
+
+Heuristic: Euclidean distance.
+
+Cost: 1 per move.
+
+Check clearance for each node: map_clearance(x,y) >= min_clearance (e.g., 0.7). Also for segment between nodes (adjacent) we can check segment_clearance >= min_clearance.
+
+After path found, convert to world waypoints.
+
+Then controller loop: get current target waypoint. Compute distance and angle error.
+
+If dynamic obstacle detection: get points from lidar2d_points('front') and 'back', combine, transform to world via to_world, then filter unmapped_points with margin 0.2 maybe. Determine if any such points are within a safety radius (e.g., 0.8 m) of the line segment from robot pose to target waypoint, or within a radius around robot. Simpler: if any unmapped point within 0.6 m of robot (or within 0.8 m ahead) then set state to WAITING. While waiting, ensure robot stays off the crossing path: we need to ensure robot is fully outside the crossing line. We can just stop (v=0) until no unmapped points within 0.8 m of robot (or maybe within 0.8 m of the line). That satisfies waiting outside.
+
+When waiting, we also need to ensure robot's whole body is outside the crossing line. Since we stop, robot remains where it is; but we must ensure we are not on the crossing line. If we approach a crossing point and detect moving object, we should stop before entering crossing zone. Our detection ahead should trigger before entering.
+
+Thus algorithm: if any unmapped point within detection radius (e.g., 1.0 m) in front of robot (within +/- 45 deg of heading) then stop.
+
+Implementation: compute points in robot frame (already from lidar). Use those points directly; if any point with x > 0 (ahead) and sqrt(x^2+y^2) < DETECT_DIST (1.0) then stop.
+
+Also consider points behind (if moving object could approach from side). Simpler: if any unmapped point within 0.8 m of robot (any direction) then stop.
+
+When no dynamic obstacle, proceed with normal tracking.
+
+We also need to handle reaching goal: same as described.
+
+Add global variables: _path, _wp_idx, _waiting.
+
+Implement controller.
+
+Let's code.
+
+Potential performance: A* on grid of size about 20x30 with 0.5m resolution => 40x60=2400 nodes fine.
+
+Implement functions inside controller block (allowed). Use heapq.
+
+Add debug prints: print("DBG", ...) with relevant info.
+
+We need to ensure print override works.
+
+Let's craft code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\n# Global state for path planning and execution\n_path = None          # List of (x, y) waypoints from START to GOAL\n_wp_idx = 0           # Current waypoint index\n_waiting = False      # Whether we are currently waiting for a dynamic obstacle\n\n# Parameters\n_RES = 0.5            # Grid resolution for A* (meters)\n_MIN_CLEAR = 0.7      # Minimum clearance from static map (meters)\n_DETECT_DIST = 1.0    # Distance to consider a dynamic obstacle (meters)\n\ndef _plan_path():\n    \"\"\"Compute a collision‑free waypoint list using A* on a coarse grid.\n    Returns a list of (x, y) points including START and GOAL.\n    \"\"\"\n    # bounds from WALLS (inner area)\n    wx0, wx1, wy0, wy1 = WALLS\n    # grid extents\n    ix_min = int(math.floor(wx0 / _RES))\n    iy_min = int(math.floor(wy0 / _RES))\n    ix_max = int(math.ceil(wx1 / _RES))\n    iy_max = int(math.ceil(wy1 / _RES))\n\n    def world(ix, iy):\n        return ix * _RES, iy * _RES\n\n    # helper to test clearance of a cell centre\n    def cell_clear(ix, iy):\n        x, y = world(ix, iy)\n        return map_clearance(x, y) >= _MIN_CLEAR\n\n    # start / goal grid indices\n    sx, sy, _ = START\n    gx, gy, _ = GOAL\n    s_ix, s_iy = int(round(sx / _RES)), int(round(sy / _RES))\n    g_ix, g_iy = int(round(gx / _RES)), int(round(gy / _RES))\n\n    # A* structures\n    open_set = []\n    heapq.heappush(open_set, (0.0, (s_ix, s_iy)))\n    came_from = {}\n    g_score = { (s_ix, s_iy): 0.0 }\n\n    def heuristic(ix, iy):\n        return math.hypot((ix - g_ix) * _RES, (iy - g_iy) * _RES)\n\n    # 8‑connected moves\n    moves = [ (1,0), (-1,0), (0,1), (0,-1), (1,1), (1,-1), (-1,1), (-1,-1) ]\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == (g_ix, g_iy):\n            # reconstruct path\n            path = []\n            cur = current\n            while cur != (s_ix, s_iy):\n                path.append(world(*cur))\n                cur = came_from[cur]\n            path.append(world(s_ix, s_iy))\n            path.reverse()\n            # append exact GOAL position (may differ from grid centre)\n            path.append((gx, gy))\n            return path\n        cx, cy = current\n        for dx, dy in moves:\n            nx, ny = cx + dx, cy + dy\n            # bounds check\n            if nx < ix_min or nx > ix_max or ny < iy_min or ny > iy_max:\n                continue\n            # static clearance check for the target cell\n            if not cell_clear(nx, ny):\n                continue\n            # also check clearance of the segment between cells (more robust)\n            p = world(cx, cy)\n            q = world(nx, ny)\n            if segment_clearance(p, q) < _MIN_CLEAR:\n                continue\n            tentative_g = g_score[current] + math.hypot(dx, dy) * _RES\n            if (nx, ny) not in g_score or tentative_g < g_score[(nx, ny)]:\n                g_score[(nx, ny)] = tentative_g\n                f = tentative_g + heuristic(nx, ny)\n                heapq.heappush(open_set, (f, (nx, ny)))\n                came_from[(nx, ny)] = current\n    # if we exit loop, no path found\n    return None\n\ndef _dynamic_obstacle_ahead(pose):\n    \"\"\"Return True if an unmapped point (dynamic object) is within DETECT_DIST in front of robot.\"\"\"\n    # get latest scans\n    pts_front = lidar2d_points('front')\n    pts_back = lidar2d_points('back')\n    if pts_front.size == 0 and pts_back.size == 0:\n        return False\n    pts = np.vstack([pts_front, pts_back])\n    # transform to world coordinates (using the pose at which the scan was taken)\n    # The scans are slightly old, but we use the current pose as required by the API.\n    pts_world = to_world(pts, pose)\n    # keep only points that are not part of the static map (dynamic candidates)\n    dyn_pts = unmapped_points(pts_world, margin=0.2)\n    if dyn_pts.size == 0:\n        return False\n    # compute robot‑frame coordinates of these dynamic points using inverse transform\n    x, y, yaw = pose\n    c, s = math.cos(-yaw), math.sin(-yaw)\n    # translate\n    rel = dyn_pts[:, :2] - np.array([x, y])\n    # rotate into robot frame\n    rel_x = c * rel[:,0] - s * rel[:,1]\n    rel_y = s * rel[:,0] + c * rel[:,1]\n    # consider points ahead (within +/- 60 deg) and within DETECT_DIST\n    ahead = (rel_x > 0) & (np.hypot(rel_x, rel_y) < _DETECT_DIST) & (np.abs(rel_y) < rel_x * math.tan(math.radians(60)))\n    return np.any(ahead)\n\ndef controller(t, pose, env):\n    global _path, _wp_idx, _waiting\n    # initialise path on first call\n    if _path is None:\n        _path = _plan_path()\n        if _path is None:\n            print(\"DBG\", f\"[FAIL] No path found from START to GOAL\")\n            return 0.0, 0.0, True  # abort mission safely\n        _wp_idx = 0\n        print(\"DBG\", f\"[INFO] Path computed with {len(_path)} waypoints\")\n\n    # current target waypoint (skip if we are already at the last one)\n    if _wp_idx >= len(_path):\n        # reached final waypoint – enter alignment phase\n        tx, ty, tyaw = GOAL\n        x, y, yaw = pose\n        e = math.atan2(math.sin(tyaw - yaw), math.cos(tyaw - yaw))\n        w = max(-0.4, min(0.4, 1.5 * e))\n        v = 0.0\n        done = abs(e) < 0.05\n        print(\"DBG\", f\"ALIGN t={t:.2f} e={e:.3f} w={w:.3f} done={done}\")\n        return v, w, done\n\n    tx, ty = _path[_wp_idx]\n    x, y, yaw = pose\n    # distance and heading error to current waypoint\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    target_angle = math.atan2(dy, dx)\n    e = math.atan2(math.sin(target_angle - yaw), math.cos(target_angle - yaw))\n\n    # check dynamic obstacles\n    dyn_ahead = _dynamic_obstacle_ahead(pose)\n    if dyn_ahead:\n        # if we haven't already stopped, start waiting\n        if not _waiting:\n            print(\"DBG\", f\"WAIT start t={t:.2f} wp={_wp_idx} dist={dist:.2f}\")\n        _waiting = True\n    else:\n        if _waiting:\n            print(\"DBG\", f\"WAIT end t={t:.2f} wp={_wp_idx} dist={dist:.2f}\")\n        _waiting = False\n\n    if _waiting:\n        # stay still until the path ahead is clear\n        v, w = 0.0, 0.0\n        print(\"DBG\", f\"WAITING t={t:.2f} wp={_wp_idx} dyn={dyn_ahead}\")\n        return v, w, False\n\n    # waypoint advancement logic (same as reference controller)\n    if dist < 0.35 and _wp_idx < len(_path) - 1:\n        _wp_idx += 1\n        print(\"DBG\", f\"ADVANCE to wp={_wp_idx} t={t:.2f}\")\n        # recompute for new waypoint\n        tx, ty = _path[_wp_idx]\n        dx, dy = tx - x, ty - y\n        dist = math.hypot(dx, dy)\n        target_angle = math.atan2(dy, dx)\n        e = math.atan2(math.sin(target_angle - yaw), math.cos(target_angle - yaw))\n\n    # control law (same as proven safe controller)\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n        w = max(-0.4, min(0.4, 1.5 * e))\n\n    print(\"DBG\", f\"CTRL t={t:.2f} wp={_wp_idx} dist={dist:.2f} e={e:.3f} v={v:.2f} w={w:.2f} dyn={dyn_ahead}\")\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

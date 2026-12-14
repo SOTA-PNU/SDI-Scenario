@@ -109,7 +109,7 @@ bash levels/run_isaac.sh levels/level0/solution_carter_run.py   # 레벨0 정답
 bash levels/run_isaac.sh levels/level0/base_carter_run.py       # 레벨0 base (FAIL 재현)
 ```
 
-전제: `/home/jun/carter_ws` (Isaac Sim 4.5 micromamba env — `nova_carter_sim/README.md` 의
+전제: `~/carter_ws` (Isaac Sim 4.5 micromamba env — `nova_carter_sim/README.md` 의
 브링업). 환경변수 `CARTER_WS` 로 위치 변경 가능.
 
 ## 실측 결과 요약

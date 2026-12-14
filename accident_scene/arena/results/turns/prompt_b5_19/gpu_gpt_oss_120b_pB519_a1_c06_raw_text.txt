@@ -1,0 +1,26 @@
+<|channel|>analysis<|message|>Now robot moved but got stuck near start region and never progressed far enough. The path planning without clearance leads to path that goes through obstacles, causing choose_command to stop often. The robot got stuck early and then map blockage leads to replanning, but replanning same path.
+
+We need a better path that avoids static obstacles. Perhaps we can use a simple high-level heuristic: go around the perimeter: first go north (increase y) to safe y, then east (increase x) to goal. The static obstacles are scattered but perhaps there is a corridor along the left side (west) then up. But we need deterministic.
+
+Simplify: Use waypoints: (START.x, START.y + 5), (START.x + 15, START.y + 5), (GOAL.x, GOAL.y). This may avoid many boxes. But we cannot hardcode numbers? We can compute them based on map bounds: go to y = wy0 + margin, then x = wx1 - margin.
+
+We can define a two-segment path: from start to intermediate point (start.x, wy1 - 1) (north near top wall), then to goal. This goes up along left side then across top. Might avoid obstacles.
+
+Let's implement a simple path generator: if direct A* fails (or we skip), just set path = [START[:2], (START[0], WALLS[3] - 0.5), (GOAL[0], WALLS[3] - 0.5), GOAL[:2]].
+
+Check if this passes choose_command safety.
+
+We'll replace _plan_path to generate this simple corridor path.
+
+Implement:
+
+def _plan_path():
+    start = START[:2]; goal = GOAL[:2]; top_y = WALLS[3] - 0.5; right_x = WALLS[1] - 0.5
+    path = [start, (start[0], top_y), (right_x, top_y), goal]
+    _GLOBAL_PATH = path; _PATH_IDX=0.
+
+Now controller will follow.
+
+Let's implement.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\n\n# Global state\n_GLOBAL_PATH = None          # List of (x, y) waypoints from START to GOAL\n_PATH_IDX = 0                # Index of next waypoint to head to\n_BLOCK_START = None          # Time when map blockage started\n\n\ndef _clamp(val, lo, hi):\n    return max(lo, min(hi, val))\n\n\ndef _plan_path():\n    \"\"\"Create a simple rectangular corridor path that stays away from walls.\n    The path goes north to near the top wall, then east to near the right wall,\n    then directly to the goal. This avoids the dense static obstacles in the\n    centre of the arena.\n    \"\"\"\n    global _GLOBAL_PATH, _PATH_IDX\n    start = START[:2]\n    goal = GOAL[:2]\n    # Keep a safe margin (0.5 m) from the outer walls.\n    margin = 0.5\n    top_y = WALLS[3] - margin   # y max - margin\n    right_x = WALLS[1] - margin # x max - margin\n    # Build waypoints: up, right, then goal.\n    path = [start, (start[0], top_y), (right_x, top_y), goal]\n    _GLOBAL_PATH = path\n    _PATH_IDX = 0\n    print(f\"DBG simple corridor path planned with {len(path)} points\")\n    return True\n\n\ndef _advance_index(pose):\n    global _PATH_IDX\n    if _GLOBAL_PATH is None:\n        return\n    while _PATH_IDX < len(_GLOBAL_PATH) - 1:\n        wx, wy = _GLOBAL_PATH[_PATH_IDX]\n        if math.hypot(pose[0] - wx, pose[1] - wy) < 0.2:\n            _PATH_IDX += 1\n        else:\n            break\n\n\ndef controller(t, pose, env):\n    global _GLOBAL_PATH, _PATH_IDX, _BLOCK_START\n    _BASE_DBG_STATE[\"t\"] = t\n    if _GLOBAL_PATH is None:\n        if not _plan_path():\n            return 0.0, 0.0, False\n    _advance_index(pose)\n    target_xy = _GLOBAL_PATH[_PATH_IDX]\n    # Goal alignment / stop handling\n    d_goal = math.hypot(GOAL[0] - pose[0], GOAL[1] - pose[1])\n    e_yaw = math.atan2(math.sin(GOAL[2] - pose[2]), math.cos(GOAL[2] - pose[2]))\n    if d_goal <= 0.5:\n        if abs(e_yaw) > 0.15:\n            v, w, info = choose_command(0.0, _clamp(1.5 * e_yaw, -0.4, 0.4), GOAL[:2])\n            return v, w, False\n        else:\n            v, w, info = choose_command(0.0, 0.0, GOAL[:2])\n            done = (abs(v) < 1e-6 and abs(w) < 1e-6)\n            return v, w, done\n    # Follow waypoint\n    dx = target_xy[0] - pose[0]\n    dy = target_xy[1] - pose[1]\n    dist = math.hypot(dx, dy)\n    angle_to_target = math.atan2(dy, dx)\n    e = math.atan2(math.sin(angle_to_target - pose[2]), math.cos(angle_to_target - pose[2]))\n    if abs(e) > 0.35:\n        v_follow = 0.0\n        w_follow = _clamp(1.5 * e, -0.4, 0.4)\n    else:\n        v_follow = min(0.3, 0.5 * dist + 0.1)\n        w_follow = _clamp(1.5 * e, -0.4, 0.4)\n    v_cmd, w_cmd, info = choose_command(v_follow, w_follow, target_xy)\n    # Detect prolonged map blockage and trigger replanning (here we simply keep trying)\n    blocked = (info.get('chosen') == 'stop' and info['candidates']['follow']['t_hit_map'] is not None)\n    if blocked:\n        if _BLOCK_START is None:\n            _BLOCK_START = t\n        elif t - _BLOCK_START > 10.0:\n            print(\"DBG replanning after prolonged blockage\")\n            _plan_path()\n            _BLOCK_START = None\n    else:\n        _BLOCK_START = None\n    return v_cmd, w_cmd, False\n\n# ========================= [END EDIT REGION] ==============================="}<|call|>

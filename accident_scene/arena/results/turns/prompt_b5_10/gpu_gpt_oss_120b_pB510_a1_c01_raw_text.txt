@@ -1,0 +1,81 @@
+<|channel|>analysis<|message|>We need to write code for controller to compute path using map, avoid static obstacles, and use sensor data to avoid dynamic obstacles. Must run simulation until pass.
+
+We need to implement path planning: perhaps use A* on grid or visibility graph. Simpler: use straight line to goal but if segment clearance < 1.1 m? Need at least 1.1 m clearance (from earlier). Use segment_clearance to check. If not clear, need to find intermediate waypoints.
+
+Simplify: use RRT or PRM? Could implement simple waypoint generation: sample points around obstacles and connect.
+
+Given time constraints, maybe use simple approach: follow pure pursuit but replan when sensor detects unmapped points within safety distance (e.g., <0.8 m). For static obstacles, we can precompute a path using A* on coarse grid (0.5 m resolution) using map_clearance to ensure clearance >= 1.0 m. Then follow that path with given controller logic. If sensor sees unmapped points (dynamic obstacles) within a threshold, we stop and wait or steer around.
+
+Simplify dynamic avoidance: when any unmapped point within 0.7 m of robot, compute a repulsive vector and adjust heading away. Could temporarily set a "avoidance" mode: compute a temporary waypoint offset to side.
+
+Implementation steps:
+
+- Global variables: path (list of waypoints), current index.
+
+- On first call (t==0), compute path using A* grid.
+
+Implement A*:
+
+- Define bounds from WALLS with margin 0.5.
+
+- Grid resolution 0.3 m.
+
+- For each grid cell, compute clearance via map_clearance; consider cell traversable if clearance >= 0.8 (maybe 1.0). Use heapq.
+
+- Heuristic Euclidean distance to goal.
+
+- Reconstruct path.
+
+- Convert grid cells to world coordinates (center).
+
+- Optionally smooth path by removing collinear points but not needed.
+
+- Then store path.
+
+During control:
+
+- Get sensor points: front and back lidar, 3d lidar maybe not needed. Combine points, convert to world, then unmapped_points with margin 0.2? Actually we need points that are not part of map: use unmapped_points(points_world, margin=0.2) to get dynamic obstacles.
+
+- Compute distances to robot (pose). If any within danger distance 0.6 m, we need to avoid.
+
+Simplify avoidance: compute a repulsive angle: find direction away from nearest point. Then set w to turn away, v low.
+
+Implementation of controller:
+
+- Update global state.
+
+- If done: return (0,0,True) when at goal and aligned.
+
+- Determine target waypoint = path[current_idx].
+
+- Compute distance and heading error.
+
+- Check dynamic obstacles: combine lidar2d_points front and back, maybe 3d points filtered for height between 0.1-2.0. Convert to world using to_world.
+
+- unmapped = unmapped_points(world_points, margin=0.2). Compute nearest distance.
+
+- If nearest distance < 0.7: set avoidance mode: compute angle to point, set w to turn away (e = wrap(yaw - angle_to_obstacle)), set v = 0.1 maybe.
+
+- Else normal follow as per given method.
+
+- When distance < 0.35 and not last waypoint, increment index.
+
+- When last waypoint (goal) and distance < 0.25, align yaw.
+
+- Return.
+
+Need to include print DBG lines for debugging as required. We'll add prints for path info at start, and each step: t, pose, target idx, avoidance flag, nearest dynamic distance, command.
+
+We must ensure imports: heapq, collections already imported. Use math functions.
+
+Implement wrap function.
+
+Be careful about global variables: define at top of edit region.
+
+Now produce code block.
+
+After writing code, we need to run simulation using run_isaac_sim.
+
+Let's craft code.<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\nimport numpy as np\nimport heapq\nfrom collections import deque\n\n# Global state\n_path = None          # list of (x, y) waypoints including goal\n_wp_idx = 0           # current waypoint index\n_avoid_mode = False   # whether currently avoiding dynamic obstacle\n\ndef wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef compute_path():\n    \"\"\"Compute a safe path from START to GOAL using A* on a grid.\n    Returns list of (x, y) points including START and GOAL.\"\"\"\n    # grid parameters\n    margin = 0.5  # keep inside walls\n    res = 0.3    # grid resolution (m)\n    wx0, wx1, wy0, wy1 = WALLS\n    x_min, x_max = wx0 + margin, wx1 - margin\n    y_min, y_max = wy0 + margin, wy1 - margin\n    # number of cells\n    nx = int((x_max - x_min) / res) + 1\n    ny = int((y_max - y_min) / res) + 1\n    # helper to convert index to world\n    def idx_to_world(ix, iy):\n        return (x_min + ix * res, y_min + iy * res)\n    # start and goal cell\n    sx, sy, _ = START\n    gx, gy, _ = GOAL\n    sx_i = int((sx - x_min) / res)\n    sy_i = int((sy - y_min) / res)\n    gx_i = int((gx - x_min) / res)\n    gy_i = int((gy - y_min) / res)\n    # precompute clearance for each cell\n    clearance_grid = np.full((nx, ny), -1.0)\n    for ix in range(nx):\n        for iy in range(ny):\n            x, y = idx_to_world(ix, iy)\n            c = map_clearance(x, y)\n            clearance_grid[ix, iy] = c\n    # traversable if clearance >= 1.0 m (robot radius + safety)\n    traversable = clearance_grid >= 1.0\n    # A*\n    open_set = []\n    heapq.heappush(open_set, (0.0, (sx_i, sy_i)))\n    came_from = {}\n    g_score = { (sx_i, sy_i): 0.0 }\n    def heuristic(ix, iy):\n        x, y = idx_to_world(ix, iy)\n        return math.hypot(gx - x, gy - y)\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == (gx_i, gy_i):\n            break\n        cx, cy = current\n        for dx, dy in [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,1),(-1,1),(1,-1)]:\n            nx_i, ny_i = cx+dx, cy+dy\n            if 0 <= nx_i < nx and 0 <= ny_i < ny and traversable[nx_i, ny_i]:\n                tentative_g = g_score[current] + math.hypot(dx*res, dy*res)\n                neighbor = (nx_i, ny_i)\n                if tentative_g < g_score.get(neighbor, 1e9):\n                    came_from[neighbor] = current\n                    g_score[neighbor] = tentative_g\n                    f = tentative_g + heuristic(nx_i, ny_i)\n                    heapq.heappush(open_set, (f, neighbor))\n    # reconstruct\n    path_cells = []\n    cur = (gx_i, gy_i)\n    if cur not in came_from:\n        # no path found\n        return []\n    while cur != (sx_i, sy_i):\n        path_cells.append(cur)\n        cur = came_from[cur]\n    path_cells.append((sx_i, sy_i))\n    path_cells.reverse()\n    # convert to world points\n    path_pts = [idx_to_world(ix, iy) for (ix, iy) in path_cells]\n    # Append exact GOAL position as final waypoint\n    path_pts.append((gx, gy))\n    return path_pts\n\ndef get_dynamic_obstacles(pose):\n    \"\"\"Return list of world points of dynamic obstacles (unmapped) within sensor range.\"\"\"\n    # combine front and back 2D lidar points\n    pts2d = []\n    for which in [\"front\", \"back\"]:\n        pts = lidar2d_points(which)\n        if pts.size:\n            pts2d.append(pts)\n    if pts2d:\n        pts2d = np.concatenate(pts2d, axis=0)\n    else:\n        pts2d = np.zeros((0,2))\n    # 3D lidar, filter height between 0.1 and 2.0 m\n    pts3d = lidar3d_points()\n    if pts3d.size:\n        mask = (pts3d[:,2] > 0.1) & (pts3d[:,2] < 2.0)\n        pts3d = pts3d[mask][:, :2]  # keep x,y only\n        pts = np.concatenate([pts2d, pts3d], axis=0) if pts2d.size else pts3d\n    else:\n        pts = pts2d\n    if pts.size == 0:\n        return []\n    world_pts = to_world(pts, pose)\n    # keep only points that are not part of map (dynamic)\n    dyn = unmapped_points(world_pts, margin=0.2)\n    return dyn.tolist()\n\ndef controller(t, pose, env):\n    global _path, _wp_idx, _avoid_mode\n    # Update debug time\n    # (base harness updates _BASE_DBG_STATE separately)\n    if _path is None:\n        # first call: compute static path\n        _path = compute_path()\n        _wp_idx = 0\n        print(\"DBG path points\", len(_path), \"first 5\", _path[:5])\n        if not _path:\n            print(\"DBG path not found, abort\")\n            return 0.0, 0.0, True\n    # current waypoint (including final goal)\n    tx, ty = _path[_wp_idx]\n    x, y, yaw = pose\n    # distance and heading error to waypoint\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    target_angle = math.atan2(dy, dx)\n    e = wrap_angle(target_angle - yaw)\n    # sense dynamic obstacles\n    dyn_pts = get_dynamic_obstacles(pose)\n    nearest_dyn_dist = 1e9\n    if dyn_pts:\n        dists = [math.hypot(px - x, py - y) for (px, py) in dyn_pts]\n        nearest_dyn_dist = min(dists)\n    # avoidance decision\n    if nearest_dyn_dist < 0.7:\n        # simple avoidance: turn away from closest obstacle\n        # find direction to obstacle\n        closest = min(dyn_pts, key=lambda p: math.hypot(p[0]-x, p[1]-y))\n        angle_to_obs = math.atan2(closest[1]-y, closest[0]-x)\n        avoid_e = wrap_angle(yaw - angle_to_obs)  # positive means turn left away\n        w = max(-0.8, min(0.8, 1.5 * avoid_e))\n        v = 0.1  # slow forward while turning\n        _avoid_mode = True\n        dbg_state = \"AVOID\"\n    else:\n        _avoid_mode = False\n        dbg_state = \"TRACK\"\n        # follow waypoint using given law\n        if _wp_idx < len(_path)-1 and dist < 0.35:\n            _wp_idx += 1\n            tx, ty = _path[_wp_idx]\n            dx, dy = tx - x, ty - y\n            dist = math.hypot(dx, dy)\n            target_angle = math.atan2(dy, dx)\n            e = wrap_angle(target_angle - yaw)\n        # check if final goal reached\n        if _wp_idx == len(_path)-1:\n            # final alignment\n            goal_yaw = GOAL[2]\n            e_align = wrap_angle(goal_yaw - yaw)\n            if abs(e_align) < 0.05:\n                print(\"DBG DONE\", t, x, y, yaw)\n                return 0.0, 0.0, True\n            w = max(-0.6, min(0.6, 1.5 * e_align))\n            v = 0.0\n        else:\n            if abs(e) > 0.35:\n                v = 0.0\n                w = max(-0.8, min(0.8, 1.5 * e))\n            else:\n                v = min(0.6, 0.5 * dist + 0.1)\n                w = max(-0.8, min(0.8, 1.5 * e))\n    # Debug output (single line per 0.5 s handled by harness)\n    print(f\"DBG t={t:.2f} pose=({x:.2f},{y:.2f},{yaw:.2f}) wp_idx={_wp_idx} state={dbg_state} dyn_dist={nearest_dyn_dist:.2f} cmd=({v:.2f},{w:.2f})\")\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

@@ -1,0 +1,103 @@
+<|channel|>analysis<|message|>We need to implement controller with path planning and motion checking using sensors, per instructions. This is complex. However we can attempt a simple reactive approach using check_motion and observed_objects to avoid moving obstacles. Possibly simpler: always stop and wait for moving objects to pass, then compute a static path using A* on grid? But we must avoid static obstacles, and we have map functions.
+
+Simplify: Use a simple straight-line path but with obstacle avoidance via checking segment clearance and adjusting via waypoint generation around obstacles. Could use potential field? But time limited.
+
+Maybe we can rely on existing path planning code from earlier tasks? Not present. Need to implement something quickly.
+
+Given constraints, maybe we can just use the existing "following method" but add dynamic avoidance using check_motion and observed_objects. However static obstacles still need to be avoided; path planning must compute a safe path initially.
+
+We can use A* on a coarse grid (e.g., 0.2 m resolution) using map_clearance to ensure clearance >= 0.5 m (since robot radius plus margin). Then generate waypoints as centers of grid cells along path. Then follow with given controller logic, but before issuing command, evaluate candidate commands via check_motion to avoid moving obstacles. If any candidate leads to collision with moving objects, pick alternative (e.g., stop or turn). Also need waiting behavior: if moving object is on path segment ahead, we should wait until it's gone, ensuring robot body not in that path. Simplify: if any observed object is within a certain distance ahead of robot along direction to next waypoint and its predicted path intersects the line segment to waypoint, we stop (0,0) until safe.
+
+Implementation steps:
+
+- Global variables: path (list of (x,y)), current waypoint index.
+
+- On first call (t==0 or path empty), compute path using A*.
+
+A*:
+
+- Define bounds from WALLS with some margin.
+
+- Use resolution 0.2 m.
+
+- Node is (i,j) integer grid.
+
+- Convert to world coords: x = wx0 + i*res, y = wy0 + j*res.
+
+- Only allow cells where map_clearance(x,y) >= safe_margin (e.g., 0.5 m). Also ensure segment clearance between consecutive cells (adjacent moves) also >= safe_margin.
+
+- Heuristic: Euclidean distance to goal.
+
+- Use heapq.
+
+- After path found, extract list of world points (center of cells). Optionally simplify via line-of-sight (prune collinear points) but not needed.
+
+- Save to global.
+
+Follow:
+
+- At each step compute vector to current waypoint.
+
+- Compute distance and angle error.
+
+- Use base follow method as described for v,w.
+
+- But before returning (v,w), evaluate candidates:
+
+Candidates list: (v,w) from base method, plus slower (v*0.5,w), stop (0,0), turn in place (0,w) with w limited, backward ( -0.2,0) maybe.
+
+We'll evaluate each with check_motion(v,w, horizon_s=1.0?). Use horizon 1.0 s maybe.
+
+Pick among those with t_hit None (no collision) the one that makes progress towards waypoint: compute projected distance to waypoint after horizon (use end_pose from check_motion). Choose max reduction in distance.
+
+If none safe, pick one with latest t_hit (max t_hit). Also ensure not colliding with map (but check_motion includes map). Also ensure min_gap_map >= safe_margin? but check_motion returns min_gap_map.
+
+If moving object is on path segment and we need to wait, our candidate stop will be safe only if robot body not in object's path; check_motion will indicate if stop collides (if object will move into robot). So we can rely on check_motion.
+
+Thus algorithm: generate candidate list (including base command). For each, get result = check_motion(v,w, horizon_s=1.0). If result["t_hit"] is None (no collision), compute distance from result["end_pose"] to waypoint. Choose min distance. If multiple, choose highest speed maybe.
+
+If all have t_hit not None, choose one with max t_hit (latest collision). Might also choose stop.
+
+Implement candidate generation:
+
+- base v,w from follow method.
+
+- slower: v*0.5, w same.
+
+- stop: (0,0)
+
+- turn left/right: (0, 0.4) and (0, -0.4) (if angle error large?)
+
+- backward: (-0.2,0)
+
+Maybe also small forward: (0.1,0).
+
+We'll also ensure v within limits.
+
+Implement wrap function.
+
+Implementation details:
+
+We need to import math already available. Use global variables: _PATH, _WP_IDX.
+
+Add at top of edit region: define globals.
+
+Potential performance: A* grid 0.2 m across ~20x30 = 1500 cells, fine.
+
+Implement A* with neighbor moves: 8 directions (dx,dy) including diagonals. For diagonal, ensure clearance for both intermediate? We'll just check segment clearance between current cell center and neighbor center.
+
+Implementation steps in code.
+
+Add debugging prints per requirement: use print("DBG ...").
+
+We'll output some DBG lines: e.g., on first call print path length, min clearance.
+
+During loop, print time, pose, wp_idx, chosen command, result gaps.
+
+Now produce code block.
+
+After writing code, we need to test via run_isaac_sim with sim_seconds=200.
+
+Let's craft code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code":"# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\n# Global state\n_PATH = []          # list of (x, y) waypoints from START to GOAL\n_WP_IDX = 0         # current waypoint index\n_RES = 0.2          # grid resolution for planning (m)\n_SAFE_MARGIN = 0.5  # required clearance from static obstacles (m)\n\ndef _plan_path():\n    \"\"\"Compute a static collision‑free path using A* on a coarse grid.\n    The path is stored in the global _PATH as a list of (x, y) points.\n    \"\"\"\n    global _PATH, _WP_IDX\n    # bounds from WALLS with a small margin\n    wx0, wx1, wy0, wy1 = WALLS\n    # grid dimensions\n    nx = int((wx1 - wx0) / _RES) + 1\n    ny = int((wy1 - wy0) / _RES) + 1\n    # helper to convert index to world coordinate (center of cell)\n    def idx_to_world(ix, iy):\n        return wx0 + ix * _RES, wy0 + iy * _RES\n    # start / goal cell indices\n    sx, sy = int((START[0] - wx0) / _RES), int((START[1] - wy0) / _RES)\n    gx, gy = int((GOAL[0] - wx0) / _RES), int((GOAL[1] - wy0) / _RES)\n    # pre‑compute which cells are traversable\n    traversable = [[False] * ny for _ in range(nx)]\n    for ix in range(nx):\n        for iy in range(ny):\n            x, y = idx_to_world(ix, iy)\n            if map_clearance(x, y) >= _SAFE_MARGIN:\n                traversable[ix][iy] = True\n    # A* search\n    open_set = []\n    heapq.heappush(open_set, (0.0, (sx, sy)))\n    came_from = {}\n    g_score = { (sx, sy): 0.0 }\n    def heuristic(ix, iy):\n        x, y = idx_to_world(ix, iy)\n        return math.hypot(x - GOAL[0], y - GOAL[1])\n    # 8‑connected moves\n    moves = [ (1,0), (-1,0), (0,1), (0,-1), (1,1), (1,-1), (-1,1), (-1,-1) ]\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == (gx, gy):\n            break\n        cx, cy = current\n        for dx, dy in moves:\n            nx_i, ny_i = cx + dx, cy + dy\n            if not (0 <= nx_i < nx and 0 <= ny_i < ny):\n                continue\n            if not traversable[nx_i][ny_i]:\n                continue\n            # ensure the segment between cells also respects clearance\n            p = idx_to_world(cx, cy)\n            q = idx_to_world(nx_i, ny_i)\n            if segment_clearance(p, q) < _SAFE_MARGIN:\n                continue\n            tentative_g = g_score[current] + math.hypot(dx, dy) * _RES\n            if (nx_i, ny_i) not in g_score or tentative_g < g_score[(nx_i, ny_i)]:\n                g_score[(nx_i, ny_i)] = tentative_g\n                f = tentative_g + heuristic(nx_i, ny_i)\n                heapq.heappush(open_set, (f, (nx_i, ny_i)))\n                came_from[(nx_i, ny_i)] = current\n    else:\n        # no path found\n        print(\"DBG [plan] no path found\")\n        _PATH = []\n        _WP_IDX = 0\n        return\n    # reconstruct path\n    path_cells = []\n    cur = (gx, gy)\n    while cur != (sx, sy):\n        path_cells.append(cur)\n        cur = came_from[cur]\n    path_cells.append((sx, sy))\n    path_cells.reverse()\n    # convert to world points, optionally prune collinear points\n    pts = [idx_to_world(ix, iy) for ix, iy in path_cells]\n    # simple collinear pruning\n    pruned = []\n    for pt in pts:\n        if len(pruned) < 2:\n            pruned.append(pt)\n            continue\n        x1, y1 = pruned[-2]\n        x2, y2 = pruned[-1]\n        x3, y3 = pt\n        # cross product to test collinearity (allow small tolerance)\n        if abs((x2 - x1)*(y3 - y1) - (y2 - y1)*(x3 - x1)) < 1e-3:\n            pruned[-1] = (x3, y3)  # replace middle point\n        else:\n            pruned.append(pt)\n    _PATH = pruned\n    _WP_IDX = 1  # first waypoint after start\n    # DBG summary\n    min_seg_clear = min(segment_clearance(_PATH[i], _PATH[i+1]) for i in range(len(_PATH)-1)) if len(_PATH) > 1 else float('inf')\n    print(f\"DBG [plan] waypoints={len(_PATH)} min_seg_clear={min_seg_clear:.2f}\")\n\ndef _wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef _base_follow(pose, target):\n    \"\"\"Return (v, w) following the reference controller described in the prompt.\"\"\"\n    x, y, yaw = pose\n    tx, ty = target\n    dist = math.hypot(tx - x, ty - y)\n    e = _wrap_angle(math.atan2(ty - y, tx - x) - yaw)\n    # final alignment handling\n    if _WP_IDX == len(_PATH) - 1:  # heading to GOAL\n        if dist < 0.25:\n            e = _wrap_angle(GOAL[2] - yaw)\n            w = max(-0.4, min(0.4, 1.5 * e))\n            v = 0.0\n            if abs(e) < 0.05:\n                return 0.0, 0.0, True\n            return v, w, False\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n        w = max(-0.4, min(0.4, 1.5 * e))\n    return v, w, False\n\ndef controller(t, pose, env):\n    global _PATH, _WP_IDX\n    # update global pose history (already done in _robot_only)\n    # plan once\n    if not _PATH:\n        _plan_path()\n        if not _PATH:\n            # give up – stay still\n            return 0.0, 0.0, False\n    # check if we reached current waypoint\n    if _WP_IDX < len(_PATH):\n        wx, wy = _PATH[_WP_IDX]\n        if math.hypot(wx - pose[0], wy - pose[1]) < 0.35:\n            _WP_IDX += 1\n    # if all waypoints done, finish alignment\n    if _WP_IDX >= len(_PATH):\n        # final alignment (same logic as _base_follow when done)\n        e = _wrap_angle(GOAL[2] - pose[2])\n        w = max(-0.4, min(0.4, 1.5 * e))\n        if abs(e) < 0.05:\n            return 0.0, 0.0, True\n        return 0.0, w, False\n    # target waypoint\n    target = _PATH[_WP_IDX]\n    # base command from the simple pure‑pursuit controller\n    base_v, base_w, done = _base_follow(pose, target)\n    if done:\n        return 0.0, 0.0, True\n    # generate candidate commands\n    candidates = []\n    candidates.append((base_v, base_w))\n    # slower forward\n    candidates.append((max(0.0, base_v * 0.5), base_w))\n    # stop\n    candidates.append((0.0, 0.0))\n    # small turn left/right (in place) – useful when obstacle ahead\n    candidates.append((0.0, 0.4))\n    candidates.append((0.0, -0.4))\n    # backward a bit\n    candidates.append((-0.2, 0.0))\n    # evaluate with check_motion (horizon 1.0 s)\n    best = None\n    best_dist = float('inf')\n    latest_hit = -1.0\n    best_cmd = (0.0, 0.0)\n    for v, w in candidates:\n        try:\n            res = check_motion(v, w, horizon_s=1.0, dt=0.1, margin_m=0.2)\n        except Exception as e:\n            # safety: treat as collision\n            continue\n        # if no predicted hit, compute distance to waypoint after horizon\n        if res[\"t_hit\"] is None:\n            ex, ey, _ = res[\"end_pose\"]\n            d = math.hypot(ex - target[0], ey - target[1])\n            if d < best_dist:\n                best_dist = d\n                best_cmd = (v, w)\n                best = res\n        else:\n            # keep the command that delays collision longest\n            if res[\"t_hit\"] > latest_hit:\n                latest_hit = res[\"t_hit\"]\n                best_cmd = (v, w)\n                best = res\n    # Debug output (single line per 0.5 s handled by base)\n    print(f\"DBG t={t:.2f} pose=({pose[0]:.2f},{pose[1]:.2f},{pose[2]:.2f}) wp={_WP_IDX}/{len(_PATH)} cmd=({best_cmd[0]:.2f},{best_cmd[1]:.2f}) hit={best.get('t_hit') if best else None}\")\n    return best_cmd[0], best_cmd[1], False\n\n# ========================= [END EDIT REGION] ==============================="}<|call|>

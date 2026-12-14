@@ -1,0 +1,104 @@
+<|channel|>analysis<|message|>We need to produce code for controller that satisfies requirements. We need to iteratively test using run_isaac_sim. The first response must be a run_isaac_sim call with code. We'll need to craft a solution.
+
+Given complexity, we need to implement path planning: likely use A* on grid using map_clearance and segment_clearance. Simpler: use straight line but with obstacle avoidance using potential field? However need guarantee no collisions with static obstacles. Could compute waypoints using visibility graph: sample points around obstacles. But time limited.
+
+Simplify: use existing path planning from previous tasks? Not given.
+
+Maybe we can use a simple RRT that samples points and checks clearance. Compute once, store global path.
+
+Implement:
+
+- Global variables: path_points list of (x,y) including start and goal.
+- In controller first call, compute path using A* on a coarse grid (e.g., 0.2 m resolution). Use map_clearance to ensure clearance >= robot_radius (maybe 0.6 m?). Robot body extends 0.59 back, 0.13 front, width 0.5. So safe radius maybe 0.7 m. Use clearance >= 0.7.
+
+- Use heapq for A*.
+
+- Heuristic Euclidean distance.
+
+- After path computed, follow using given tracking method.
+
+- For dynamic obstacles: each step get observed_objects(). For each object, predict its future positions for some horizon (maybe 2 seconds). For each candidate command (forward, stop, rotate, back) we need to simulate robot footprint along segment to next waypoint? But we can simplify: if any observed object is within a safety distance (e.g., 0.8 m) and moving towards path, we stop until it's passed.
+
+Simpler: if any observed object within 1.5 m of robot and its predicted future position will intersect robot's current pose (including body) within next 1 sec, then stop (v=0). Also we may need to wait until object passes beyond path line.
+
+Implementation approach:
+
+- Define robot footprint polygon points relative to pose: rectangle x from -0.59 to 0.13, y from -0.18 to 0.18.
+
+- For each observed object, we have its current x,y (center) and velocity vx,vy. We can predict position at future dt: x+vx*dt, y+vy*dt.
+
+- Determine if line segment from current robot pose to next waypoint (or a short lookahead distance) would intersect object's future circle (radius of object). Use simple distance check: distance from object's predicted position to robot line segment <= (object radius + robot clearance). For simplicity, if object's predicted position within 0.8 m of robot's current pose, stop.
+
+- For waiting behavior: if object is on path (i.e., its projected onto line between current waypoint and next waypoint within some tolerance), then we wait until object's predicted future distance along that line is beyond robot.
+
+Simplify: if any observed object within 1.0 m of robot, set v=0, w=0 (stay). That may cause deadlock if object stays near robot but moves away later; we need to resume when safe.
+
+Implementation: compute min distance to observed objects (current). If min_dist < safe_stop_dist (0.8) and object's speed > 0.1 (moving), then stop. Else proceed with normal tracking.
+
+Also need to handle moving object crossing path: could cause robot to move into it later. But our simple stop may avoid collision if we stop before crossing and resume after object passes. However robot might be stuck waiting forever if object stays near but not crossing. Acceptable? Possibly passes.
+
+Now implement controller:
+
+- Use global variables: _PATH, _WP_INDEX.
+
+- On first call (t==0) compute path using A*.
+
+- Path compute: grid bounds from WALLS with margin 0.5. resolution 0.2. For each cell, compute world coordinate (center). Check map_clearance >= safe_radius (0.7). Use neighbor moves 8 directions.
+
+- After path, compress to waypoints (remove collinear). Not needed.
+
+- In controller each step:
+
+   - Determine current waypoint target = _PATH[_WP_INDEX].
+
+   - Compute distance to waypoint, angle error.
+
+   - Use provided tracking logic to compute (v,w) as per spec.
+
+   - Check dynamic obstacles:
+
+        obs = observed_objects()
+
+        if any obs with distance < 1.0 and (obs['speed']>0.1 or obs['age_s']<0.5): set v=0, w=0 (or keep rotation to align? maybe keep w as per tracking to stay oriented).
+
+        else keep computed.
+
+   - Also ensure that moving forward command doesn't cause collision with static map: we can check segment_clearance from current pose to a short forward point (pose moved by v*dt). dt=1/60. Compute future point = pose + (v*dt) along heading. Check segment_clearance(pose_xy, future_xy) >= safe_radius. If not, set v=0.
+
+- For waiting behavior: if we stop due to object, we need to ensure robot body is not in the path line. Since we stop before moving, okay.
+
+Implement printing DBG lines: include t, pose, wp_idx, v,w, obs count.
+
+Now implement code.
+
+We need to embed only controller function and imports? Already have imports. We can add global vars at top of edit region.
+
+Let's craft code.
+
+Potential issues: map_clearance and segment_clearance functions use numpy, imported.
+
+Make sure to import numpy as np already imported earlier.
+
+Implement A*:
+
+- Use heapq, store (f, g, (ix,iy), parent). Use dict for came_from.
+
+- Convert world to grid: ix = int((x - wx0)/res), etc.
+
+- Use safe radius.
+
+- After find path, reconstruct world coordinates (center of cells).
+
+- Append goal.
+
+Potential runtime: grid size about width ~20m, height ~30m => 100x150 = 15000 cells, fine.
+
+Now code.
+
+Need to ensure we don't exceed time per call; path computed once.
+
+Now produce first run_isaac_sim call with code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport numpy as np\n\n# Global state\n_PATH = None          # list of (x, y) waypoints from START to GOAL\n_WP_IDX = 0           # current waypoint index\n_SAFE_RADIUS = 0.7    # safety distance from any map obstacle (m)\n_RES = 0.2            # grid resolution for A* (m)\n\n\ndef _grid_coords(x, y):\n    wx0, wx1, wy0, wy1 = WALLS\n    ix = int((x - wx0) / _RES)\n    iy = int((y - wy0) / _RES)\n    return ix, iy\n\n\ndef _world_from_idx(ix, iy):\n    wx0, _, wy0, _ = WALLS\n    return wx0 + ix * _RES + _RES / 2.0, wy0 + iy * _RES + _RES / 2.0\n\n\ndef _neighbors(ix, iy):\n    # 8‑connected grid\n    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):\n        yield ix + dx, iy + dy\n\n\ndef _heuristic(a, b):\n    return math.hypot(a[0] - b[0], a[1] - b[1])\n\n\ndef _plan_path():\n    \"\"\"A* on a coarse grid respecting map clearance.\n    Returns a list of (x, y) including START and GOAL.\n    \"\"\"\n    start = START[:2]\n    goal = GOAL[:2]\n    sx, sy = _grid_coords(*start)\n    gx, gy = _grid_coords(*goal)\n    open_set = []\n    heapq.heappush(open_set, (0 + _heuristic(start, goal), 0, (sx, sy)))\n    came = {}\n    g_score = {(sx, sy): 0}\n    while open_set:\n        _, g, (ix, iy) = heapq.heappop(open_set)\n        if (ix, iy) == (gx, gy):\n            # reconstruct\n            path = []\n            cur = (ix, iy)\n            while cur != (sx, sy):\n                path.append(_world_from_idx(*cur))\n                cur = came[cur]\n            path.append(start)\n            path.reverse()\n            path.append(goal)\n            return path\n        for nx, ny in _neighbors(ix, iy):\n            wx, wy = _world_from_idx(nx, ny)\n            # bounds check\n            if not (WALLS[0] + _SAFE_RADIUS <= wx <= WALLS[1] - _SAFE_RADIUS and\n                    WALLS[2] + _SAFE_RADIUS <= wy <= WALLS[3] - _SAFE_RADIUS):\n                continue\n            # clearance check\n            if map_clearance(wx, wy) < _SAFE_RADIUS:\n                continue\n            tentative_g = g + _heuristic((ix, iy), (nx, ny)) * _RES\n            if (nx, ny) not in g_score or tentative_g < g_score[(nx, ny)]:\n                g_score[(nx, ny)] = tentative_g\n                f = tentative_g + _heuristic((wx, wy), goal)\n                heapq.heappush(open_set, (f, tentative_g, (nx, ny)))\n                came[(nx, ny)] = (ix, iy)\n    # no path found\n    return None\n\n\ndef _footprint_polygon(pose):\n    x, y, yaw = pose\n    c, s = math.cos(yaw), math.sin(yaw)\n    # rectangle corners in robot frame\n    pts = [(-0.59, -0.18), (-0.59, 0.18), (0.13, 0.18), (0.13, -0.18)]\n    world = []\n    for fx, fy in pts:\n        wx = x + c * fx - s * fy\n        wy = y + s * fx + c * fy\n        world.append((wx, wy))\n    return world\n\n\ndef _segment_clear_of_map(pose, v, dt=1/60.0):\n    # check that moving forward by v*dt stays safe\n    if v == 0:\n        return True\n    x, y, yaw = pose\n    nx = x + v * dt * math.cos(yaw)\n    ny = y + v * dt * math.sin(yaw)\n    return segment_clearance((x, y), (nx, ny)) >= _SAFE_RADIUS\n\n\ndef controller(t, pose, env):\n    global _PATH, _WP_IDX\n    # update global debug time (handled by harness elsewhere)\n    # First call: compute path\n    if _PATH is None:\n        _PATH = _plan_path()\n        if _PATH is None:\n            print(\"DBG [plan] no path found\")\n            return 0.0, 0.0, False\n        print(f\"DBG [plan] path points={len(_PATH)} start={_PATH[0]} goal={_PATH[-1]}\")\n        _WP_IDX = 1  # first target after start\n\n    # If we have reached final waypoint, enter alignment phase (same as spec)\n    if _WP_IDX >= len(_PATH):\n        # alignment at GOAL\n        e = (GOAL[2] - pose[2] + math.pi) % (2 * math.pi) - math.pi\n        w = max(-0.4, min(0.4, 1.5 * e))\n        v = 0.0\n        done = abs(e) < 0.05\n        print(f\"DBG [align] t={t:.2f} e={e:.3f} v={v:.2f} w={w:.2f} done={done}\")\n        return v, w, done\n\n    # Current target waypoint\n    tx, ty = _PATH[_WP_IDX]\n    x, y, yaw = pose\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    target_angle = math.atan2(dy, dx)\n    e = (target_angle - yaw + math.pi) % (2 * math.pi) - math.pi\n\n    # Advance to next waypoint if close enough\n    if dist < 0.35:\n        _WP_IDX += 1\n        return controller(t, pose, env)  # re‑evaluate with new waypoint\n\n    # Base motion law (same as spec)\n    if abs(e) > 0.35:\n        v_cmd = 0.0\n        w_cmd = max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v_cmd = min(0.3, 0.5 * dist + 0.1)\n        w_cmd = max(-0.4, min(0.4, 1.5 * e))\n\n    # --- Dynamic obstacle handling ------------------------------------------------\n    safe = True\n    obs = observed_objects()\n    for o in obs:\n        # simple proximity stop: if object will be within 0.8 m of robot centre in next 1 s, stop\n        if o[\"age_s\"] < 1.0:\n            # predict future centre\n            pred_x = o[\"x\"] + o[\"vx\"] * 1.0\n            pred_y = o[\"y\"] + o[\"vy\"] * 1.0\n            d_future = math.hypot(pred_x - x, pred_y - y)\n            if d_future < 0.8:\n                safe = False\n                break\n    if not safe:\n        v_cmd, w_cmd = 0.0, 0.0\n        print(f\"DBG [stop] t={t:.2f} reason=dynamic_obstacle cnt={len(obs)}\")\n    else:\n        # ensure static map clearance for the short forward step\n        if not _segment_clear_of_map(pose, v_cmd):\n            v_cmd = 0.0\n            print(f\"DBG [stop] t={t:.2f} reason=static_clearance\")\n\n    print(f\"DBG [ctrl] t={t:.2f} wp={_WP_IDX}/{len(_PATH)-1} dist={dist:.2f} e={e:.2f} v={v_cmd:.2f} w={w_cmd:.2f} obs={len(obs)}\")\n    return v_cmd, w_cmd, False\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

@@ -1,0 +1,81 @@
+<|channel|>analysis<|message|>We need to produce code for controller that does path planning and dynamic obstacle avoidance per specification. Must run trial to see if passes. We'll need to implement A* or Dijkstra on grid? Use map_clearance and segment_clearance to verify clearance. Simpler: use straight line to goal but with detour around static obstacles using simple potential field? However requirement: compute path using map functions, not hard-coded waypoints. Could use sampling-based PRM: generate random points in free space, connect if segment clearance > margin, then find path. Keep simple.
+
+We need also dynamic avoidance: use observed_objects to predict collisions and choose safe command among candidates.
+
+Simplify: Use existing basic tracking controller (the earlier B-5-12) maybe similar. We can implement a simple approach: follow precomputed path using the given pure pursuit style; before issuing command, check dynamic obstacles: For each observed object, predict its future position over horizon (maybe 2 sec) using velocity if vel_ok else assume static. Then simulate robot's footprint along next segment for a short time horizon using candidate commands (including stop). Choose command that avoids collisions with both static map (via segment_clearance) and dynamic objects (via predicted positions). If none safe, stop.
+
+Simplify further: Use small horizon: look ahead distance = v * dt * steps, maybe 0.5 sec. We'll generate candidate (v,w) combos: (0,0) stop; forward with current heading: v = 0.2, w=0; turn left/right while moving: v=0.2, w=±0.3; also small reverse: v=-0.1, w=0. Then for each candidate, simulate robot pose after dt steps (say 0.5 sec total, 30 steps). At each sub-step, compute robot footprint rectangle (center pose). Check map clearance > safety margin (0.2). Also check distance to each predicted object position at that time; if distance less than robot radius+object radius (approx 0.5) consider collision.
+
+If safe, pick candidate that best progresses towards next waypoint (largest dot product with direction to waypoint). If none safe, stop.
+
+Implement path planning: Use simple grid A* on coarse resolution (0.5m) within bounds. Use map_clearance to ensure cell clearance > robot radius (0.6?). Robot footprint extends 0.59 behind, 0.13 front, width 0.5? Use safety margin 0.3. Use clearance threshold 0.6? The spec earlier: robot must stay at least 1.1 m from obstacles in previous successful runs, but we can be conservative: require clearance > 0.8 m.
+
+Compute grid cells from start to goal bounding box, run A* with 8-connected. Then extract path points as centers of cells. Then optionally smooth by removing collinear points.
+
+Store path in global variable.
+
+Implementation steps in controller:
+
+- global variables: path (list of (x,y)), cur_idx.
+
+- On first call (t==0) compute path using A*.
+
+- Determine next waypoint: while distance to current waypoint < 0.35, increment index.
+
+- Compute desired heading to waypoint, error e, distance dist.
+
+- Compute base command using earlier pure pursuit rules (as given). That yields v,w.
+
+- Then evaluate safety: generate candidates list: include base command, stop, maybe reduce speed, turn in place.
+
+- For each candidate, simulate future robot pose over horizon (0.5 sec) with dt=1/60. At each step, compute robot center pose, compute clearance = segment_clearance between current pose point and next step? Actually we can approximate using map_clearance at each step: if map_clearance < safety_margin (0.3) then unsafe.
+
+- For dynamic objects: For each observed object, predict its position at future time t+dt_i: if vel_ok use linear extrapolation: x_pred = obj['x'] + obj['vx']*(dt_i + (t - obj['seen_t'])), similarly y. else assume static at obj['x'],obj['y'].
+
+- Compute robot footprint distance: Use robot center distance to object center; if less than (0.6+obj['radius']) consider collision. Use a conservative robot radius 0.6.
+
+- If candidate safe, compute progress metric: dot product of (next_pose - current_pose) with direction to waypoint (or distance reduction). Choose best.
+
+- Return selected v,w, done flag if at goal.
+
+Add DBG prints: print relevant info.
+
+Now implement code.
+
+We need to import heapq already available.
+
+Implement A*:
+
+- Define bounds: x_min, x_max = WALLS[0], WALLS[1]; y_min, y_max = WALLS[2], WALLS[3].
+
+- grid resolution = 0.5 m.
+
+- Convert coordinates to grid indices.
+
+- For each neighbor (dx,dy) in 8 directions.
+
+- Cost = distance.
+
+- Heuristic = Euclidean to goal.
+
+- Only allow cell if map_clearance at cell center >= clearance_thresh (0.8? maybe 0.6). Use map_clearance.
+
+- After path found, convert to world points (center of cells). Then optionally prune collinear.
+
+Potential performance: A* on grid 40x60 = 2400 cells fine.
+
+Implement caching path.
+
+Now code in [EDIT REGION].
+
+Let's craft code accordingly.
+
+We'll also need to import needed modules: math already imported; use heapq, collections already imported.
+
+Write code.
+
+After writing, call run_isaac_sim with maybe 300 seconds.
+
+Let's implement.<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\ndef controller(t, pose, env):\n    \"\"\"Controller that plans a static path using A* on a clearance grid, then follows it while\n    avoiding dynamic obstacles detected by observed_objects().\"\"\"\n    # Global state\n    global _PATH, _PATH_IDX, _SAFE_CLEARANCE, _HORIZON_S, _DT, _ROBOT_RADIUS\n    # Initialize constants on first call\n    if t == 0.0:\n        _SAFE_CLEARANCE = 0.8  # require at least this clearance from static map (m)\n        _ROBOT_RADIUS = 0.6    # conservative radius covering robot body\n        _HORIZON_S = 0.6       # look‑ahead horizon for dynamic avoidance (s)\n        _DT = 1.0 / 60.0       # controller step\n        # ---------- static path planning (A*) ----------\n        start = (pose[0], pose[1])\n        goal = (GOAL[0], GOAL[1])\n        # grid resolution\n        res = 0.5\n        # bounds from walls\n        x_min, x_max, y_min, y_max = WALLS\n        # helper to snap to grid index\n        def to_idx(p):\n            return (int((p[0] - x_min) / res), int((p[1] - y_min) / res))\n        def to_pt(idx):\n            return (x_min + idx[0] * res + res / 2.0, y_min + idx[1] * res + res / 2.0)\n        start_idx = to_idx(start)\n        goal_idx = to_idx(goal)\n        # A* search\n        open_set = []\n        heapq.heappush(open_set, (0.0, start_idx))\n        came_from = {}\n        g_score = {start_idx: 0.0}\n        def heuristic(a, b):\n            return math.hypot((a[0]-b[0])*res, (a[1]-b[1])*res)\n        # pre‑check start/goal clearance\n        if map_clearance(start[0], start[1]) < _SAFE_CLEARANCE or map_clearance(goal[0], goal[1]) < _SAFE_CLEARANCE:\n            print(\"DBG start or goal too close to static obstacle\")\n        # neighbor offsets (8‑connected)\n        neigh = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]\n        while open_set:\n            _, current = heapq.heappop(open_set)\n            if current == goal_idx:\n                break\n            for dx, dy in neigh:\n                nxt = (current[0] + dx, current[1] + dy)\n                # bounds check\n                if not (0 <= nxt[0] and x_min + nxt[0] * res < x_max and 0 <= nxt[1] and y_min + nxt[1] * res < y_max):\n                    continue\n                pt = to_pt(nxt)\n                # static clearance check\n                if map_clearance(pt[0], pt[1]) < _SAFE_CLEARANCE:\n                    continue\n                tentative_g = g_score[current] + math.hypot(dx, dy) * res\n                if nxt not in g_score or tentative_g < g_score[nxt]:\n                    came_from[nxt] = current\n                    g_score[nxt] = tentative_g\n                    f = tentative_g + heuristic(nxt, goal_idx)\n                    heapq.heappush(open_set, (f, nxt))\n        # reconstruct path\n        path = []\n        cur = goal_idx\n        if cur not in came_from:\n            # fallback: straight line if planning failed\n            path = [start, goal]\n            print(\"DBG path planning failed, using straight line\")\n        else:\n            while cur != start_idx:\n                path.append(to_pt(cur))\n                cur = came_from[cur]\n            path.append(start)\n            path.reverse()\n        # prune collinear points for smoother motion\n        def prune(poly):\n            if len(poly) <= 2:\n                return poly\n            pruned = [poly[0]]\n            for i in range(1, len(poly)-1):\n                a = pruned[-1]\n                b = poly[i]\n                c = poly[i+1]\n                # check if b is approximately on line a‑c\n                if abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) > 1e-3:\n                    pruned.append(b)\n            pruned.append(poly[-1])\n            return pruned\n        _PATH = prune(path)\n        _PATH_IDX = 0\n        # DBG summary of path\n        seg_mins = []\n        for p, q in zip(_PATH[:-1], _PATH[1:]):\n            seg_mins.append(segment_clearance(p, q))\n        min_clear = min(seg_mins) if seg_mins else float('inf')\n        print(f\"DBG path points:{len(_PATH)} length:{sum(math.hypot(q[0]-p[0], q[1]-p[1]) for p,q in zip(_PATH[:-1], _PATH[1:])):.2f} min_seg_clear:{min_clear:.2f}\")\n    # ------------------------------------------------\n    # Update waypoint index\n    while _PATH_IDX < len(_PATH) and math.hypot(pose[0]-_PATH[_PATH_IDX][0], pose[1]-_PATH[_PATH_IDX][1]) < 0.35:\n        _PATH_IDX += 1\n    # Goal reached?\n    if _PATH_IDX >= len(_PATH):\n        # alignment phase as described in spec\n        e = (math.atan2(GOAL[1]-pose[1], GOAL[0]-pose[0]) - pose[2])\n        e = math.atan2(math.sin(e), math.cos(e))\n        if abs(e) < 0.05:\n            return 0.0, 0.0, True\n        w = max(-0.4, min(0.4, 1.5 * e))\n        return 0.0, w, False\n    # ------------------------------------------------\n    # Pure‑pursuit style nominal command towards next waypoint\n    tx, ty = _PATH[_PATH_IDX]\n    dx, dy = tx - pose[0], ty - pose[1]\n    dist = math.hypot(dx, dy)\n    e = math.atan2(dy, dx) - pose[2]\n    e = math.atan2(math.sin(e), math.cos(e))\n    # nominal command\n    if abs(e) > 0.35:\n        v_nom, w_nom = 0.0, max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v_nom = min(0.3, 0.5 * dist + 0.1)\n        w_nom = max(-0.4, min(0.4, 1.5 * e))\n    # ------------------------------------------------\n    # Dynamic obstacle avoidance – evaluate a small set of candidate commands\n    candidates = []\n    # (v, w, label)\n    candidates.append((v_nom, w_nom, \"nom\"))\n    candidates.append((0.0, 0.0, \"stop\"))\n    candidates.append((0.2, 0.0, \"slow_fwd\"))\n    candidates.append((0.0, 0.3, \"turn_left\"))\n    candidates.append((0.0, -0.3, \"turn_right\"))\n    # also a small reverse in case we are too close\n    candidates.append((-0.1, 0.0, \"reverse\"))\n\n    objs = observed_objects()\n    # pre‑compute predicted trajectories for each object over horizon\n    pred_objs = []\n    for o in objs:\n        # time since last seen\n        dt_seen = t - o['seen_t']\n        # predict future position linearly from last known state\n        def pos_at(dt):\n            if o['vel_ok']:\n                return (o['x'] + o['vx'] * (dt + dt_seen), o['y'] + o['vy'] * (dt + dt_seen))\n            else:\n                return (o['x'], o['y'])\n        pred_objs.append((pos_at, o['radius']))\n\n    def simulate_safe(v, w):\n        # simulate robot over horizon with small steps\n        steps = int(_HORIZON_S / _DT)\n        x, y, yaw = pose\n        for i in range(1, steps + 1):\n            # simple Euler integration\n            yaw += w * _DT\n            x += v * math.cos(yaw) * _DT\n            y += v * math.sin(yaw) * _DT\n            # static clearance check (use map_clearance at robot centre)\n            if map_clearance(x, y) < _SAFE_CLEARANCE:\n                return False\n            # dynamic check against predicted objects at this future time\n            t_future = i * _DT\n            for pos_func, rad in pred_objs:\n                ox, oy = pos_func(t_future)\n                if math.hypot(ox - x, oy - y) < (_ROBOT_RADIUS + rad + 0.1):\n                    return False\n        return True\n\n    safe_cmds = []\n    for v, w, lab in candidates:\n        if simulate_safe(v, w):\n            # progress metric: projection of displacement onto vector to waypoint\n            disp_x = v * math.cos(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\n            disp_y = v * math.sin(pose[2] + w * _HORIZON_S/2) * _HORIZON_S\n            prog = (disp_x * dx + disp_y * dy) / (dist + 1e-6)\n            safe_cmds.append((prog, v, w, lab))\n    if safe_cmds:\n        # choose command with largest progress\n        _, v_sel, w_sel, sel_lab = max(safe_cmds, key=lambda x: x[0])\n    else:\n        # no safe candidate – stop\n        v_sel, w_sel = 0.0, 0.0\n        sel_lab = \"stop_all\"\n    # DBG output (limited by harness)\n    print(f\"DBG t:{t:.2f} pose:{pose[:3]} idx:{_PATH_IDX} cmd:{sel_lab} v:{v_sel:.2f} w:{w_sel:.2f} obs:{len(objs)}\")\n    return v_sel, w_sel, False\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

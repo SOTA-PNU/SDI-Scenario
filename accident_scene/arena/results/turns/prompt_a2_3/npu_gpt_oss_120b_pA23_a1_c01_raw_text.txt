@@ -1,0 +1,68 @@
+<|channel|>analysis<|message|>We need to produce a controller that navigates via waypoints, avoid obstacles. We can design simple waypoint list that goes around obstacles. Use check_route to verify. Let's compute obstacles from boxes and others.
+
+But we can also implement a simple pure pursuit to follow waypoints, using raycast to avoid collisions. Simpler: predefine waypoints that go along a corridor.
+
+Start at (-9.0, -10.8). Goal (8.0, 16.5). Boxes: many scattered. Need to avoid.
+
+We could try to go north then east then north etc, staying away from boxes.
+
+Let's look at obstacles positions. We'll design waypoints:
+
+Start (-9, -10.8)
+
+Waypoints:
+1: (-9, -5) move north along left wall, but there are walls at x=-10.3 to 9.35, y -12.15 to 17.95 interior. So x=-9 is okay.
+
+Check obstacles near x=-9: many pillars at -10.45 to -9.0 etc, but x range -10.45 to -9.0 for pillars, but our x=-9 is just at edge maybe colliding. Robot width extends left/right about 0.25 forward and 0.18 left. At x=-9, robot center maybe collides with pillar at x max -9.0. So better stay x=-8.5 maybe.
+
+Let's pick x=-8.5.
+
+Waypoints:
+A: (-8.5, -5) north.
+
+Then east to maybe x=0 at y=-5? Need avoid boxes at around y -5: boxes 13 at (-0.45, -9.6) etc. At y -5 there are no boxes. So waypoint B: (0, -5).
+
+Then north to y=0? There's boxes at (-2.35,-2.57) etc. At x=0, y=0 is near box 02 at (-2.29,0.92). That's okay.
+
+Waypoint C: (0, 2). But there is box 03 at (0.5,4.2) width 5, depth0.8, so occupies x from -1.5 to 3.0, y 3.8 to 4.6 approx. So need to go left of that maybe x=-2.5.
+
+Let's go north further at x=-2.5.
+
+Waypoints: D: (-2.5, 4). Box 02 at (-2.29,0.92) width 1, depth1, occupies x -2.79 to -1.79, y 0.42 to1.42. So at x=-2.5, we are inside its x range, but we can go left of it? Actually x=-2.5 within -2.79 to -1.79, so collides. So need x=-3.5.
+
+Let's design path: after B (0,-5) go to C (-3.5,-2) maybe.
+
+Better approach: Use simple algorithm: follow a grid path: go north to y= -2, then go west to x=-5, then north to y=6, then east to x=8, then north to goal.
+
+But need avoid many obstacles.
+
+Maybe easier: Use reactive control: go straight to goal using raycast to avoid collisions, with simple wall following. Could implement simple potential field: if obstacle within 0.5 m ahead, turn away.
+
+Simplify: Use proportional controller to goal direction, but limit speed and use raycast to adjust.
+
+Implement:
+
+- Compute vector to goal.
+- Desired yaw = atan2(dy, dx)
+- Compute yaw error, set w = kp_yaw * error, clamp.
+- Set speed = max_speed * (1 - min(front_min_dist/1.0, 1))? Actually if obstacle close, reduce speed.
+
+Use raycast to get min distance in front +/- 30 degrees maybe.
+
+Implement: scan = env.raycast_scan()
+min_dist = min(d for bearing,d in scan if abs(bearing) < math.radians(30))
+If min_dist < 0.6: set speed = 0, and turn away: w = kp_turn * (some sign based on side with larger distance).
+
+Simpler: if min_dist < 0.5: set w = 1.0 * sign of bearing of closest obstacle (turn away). else normal.
+
+Implement done when distance to goal <= tolerance and yaw error small.
+
+Should pass without collisions if cautious.
+
+Let's implement controller with global state: maybe store last turn direction.
+
+Will this avoid all obstacles? Might be okay.
+
+We'll test via run_isaac_sim.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim<|constrain|>json<|message|>{"code":"def controller(t, pose, env):\n    \"\"\"Simple reactive controller navigating to GOAL while avoiding obstacles.\n    Uses a proportional heading controller and reduces speed when an obstacle\n    is detected within a safety distance in front of the robot.\n    \"\"\"\n    # Global state (persistent across calls)\n    # Store last turn direction to avoid oscillation when blocked\n    if not hasattr(controller, \"last_turn\"):\n        controller.last_turn = 0  # -1 left, 1 right, 0 none\n    # Unpack pose\n    x, y, yaw = pose\n    # Goal constants from outer scope (START, GOAL defined globally)\n    goal_x, goal_y, goal_yaw = GOAL\n    # Compute distance and bearing to goal\n    dx = goal_x - x\n    dy = goal_y - y\n    dist_to_goal = math.hypot(dx, dy)\n    # Desired heading\n    desired_yaw = math.atan2(dy, dx)\n    yaw_error = (desired_yaw - yaw + math.pi) % (2 * math.pi) - math.pi\n    # Parameters\n    max_speed = 1.0  # m/s\n    min_speed = 0.1\n    kp_yaw = 1.5\n    kp_speed = 0.5\n    safety_dist = 0.6  # start slowing when obstacle within\n    # Scan for obstacles\n    scan = env.raycast_scan()\n    # Find minimum distance in a forward cone (±30°)\n    cone_angle = math.radians(30)\n    min_dist = 6.0\n    min_bearing = 0.0\n    for bearing, d in scan:\n        if abs(bearing) <= cone_angle and d < min_dist:\n            min_dist = d\n            min_bearing = bearing\n    # Determine speed reduction based on obstacle distance\n    if min_dist < safety_dist:\n        # obstacle too close, stop and turn away\n        speed = 0.0\n        # Turn direction away from obstacle bearing\n        turn_dir = -1 if min_bearing > 0 else 1\n        # Remember turn direction to keep turning if still blocked\n        controller.last_turn = turn_dir\n        w = 1.0 * turn_dir\n    else:\n        # No close obstacle, proceed toward goal\n        controller.last_turn = 0\n        # Speed proportional to distance but limited\n        speed = max(min_speed, max_speed * (dist_to_goal / 10.0))\n        # Reduce speed if any obstacle ahead within larger range\n        if min_dist < 2.0:\n            speed *= max(0.0, (min_dist - safety_dist) / (2.0 - safety_dist))\n        # Heading control\n        w = kp_yaw * yaw_error\n        # Clamp angular speed\n        w = max(-1.5, min(1.5, w))\n    # Check if we are within goal tolerance\n    pos_tol = MISSION[\"position_tolerance_m\"]\n    yaw_tol = MISSION[\"yaw_tolerance_rad\"]\n    if dist_to_goal <= pos_tol and abs((goal_yaw - yaw + math.pi) % (2*math.pi) - math.pi) <= yaw_tol:\n        return 0.0, 0.0, True\n    # Otherwise command speed and turn\n    # Clip speed\n    speed = max(0.0, min(max_speed, speed))\n    return speed, w, False\n","sim_seconds":600}<|call|>

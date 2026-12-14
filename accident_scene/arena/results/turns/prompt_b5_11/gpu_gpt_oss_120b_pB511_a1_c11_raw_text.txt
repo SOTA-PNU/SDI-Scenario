@@ -1,0 +1,209 @@
+<|channel|>analysis<|message|>We need to debug why collisions happen. The robot is moving along a simple perimeter path: start -> up left wall -> across top -> goal. However collisions with arena_box_00 happen. That box is likely near the path. Need to examine map: arena_box_00 is likely box 00 at coordinates -6.96, -6.77. The robot path goes up left wall near x = start.x = -9.0, then across top at y = wy1 - margin = 17.95 - 0.9 = 17.05, then down to goal at (8,16.5). That's far from boxes. But earlier we used margin 0.9, so path is left wall near x=-9.0, y up to 17.05, then across top at same y, then down to goal. That should be far from boxes. But our path points: p2 = (start[0], wy1 - margin) = (-9.0, 17.05). p3 = (goal[0], wy1 - margin) = (8.0, 17.05). So path goes straight across top, far from boxes. However compute_path returns [p1,p2,p3,p4] but we used p4 = goal. That's correct.
+
+But we saw collisions with arena_box_00 (box 00 at (-6.96,-6.77)). That is far from the top path; maybe robot never gets to top because dynamic obstacles cause it to stop early and then fallback to something else? Actually we see robot staying near start area and not moving far. The trajectory shows it stuck near start region and never reaches p2. The path points length is 4, but our controller uses _wp_idx starting at 1, so first waypoint is p2 (up left wall). The robot should go north. But we see robot moves a bit forward but then stops due to dynamic obstacles detection. get_dynamic_obstacle returns unmapped points (moving objects). It appears there are many unmapped points (moving obstacles) near robot early, causing stop. The dynamic obstacles are moving objects (arena_mover?). The collision count is with arena_box_00, a static box. That suggests robot eventually collides with box 00 because path planning didn't avoid it? But robot never leaves start area; maybe after waiting, it proceeds and then goes straight forward (initial direction yaw ~1 rad ~ ~58 degrees). The start yaw is 1.0138 rad (approx 58 deg). The waypoint p2 is directly north (increase y). The robot's orientation is not north, so it will turn to face north then go. But maybe the turning path (segment from start to p2) passes close to box 00? Let's compute segment from (-9, -10.8) to (-9, 17.05) is vertical line at x=-9. That's far left of box 00 at x approx -6.96 ±0.5 width => x range -7.46 to -6.46. So vertical line at x=-9 is 1.5m away, which is > margin 0.9, so safe.
+
+But collision occurs with arena_box_00 later maybe after robot moves along top? Actually top line from (-9,17.05) to (8,17.05) passes above boxes (most boxes have y around -6 to 14). Box 00 y -6.77, so top line y=17.05 is far above. So why collision? Possibly because compute_path fallback to A* due to segment clearance check failing. segment_clearance for p2->p3 might be less than margin due to some map clearance less than 0.9? segment_clearance checks minimum clearance along segment; if any point too close to static obstacles (< margin) then fallback. Perhaps there is a pillar near top that reduces clearance below 0.9. Indeed there are many FIXED_OBSTACLES like pillars near walls. Some may be at y near 17.0. For instance SM_FuseBox_24: y range 17.75-18.0, x -4.15 to -4.05. That's near top border. So segment from (-9,17.05) to (8,17.05) passes near that fusebox at y 17.75-18.0, but our segment y=17.05 is below that, maybe clearance less than 0.9? The fusebox top is at y min 17.75, so distance from segment y=17.05 is 0.7, less than margin 0.9, causing segment clearance < margin, fallback to A*. A* path may go through low-clearance area leading to collisions.
+
+Thus need to increase margin to ensure path avoids those top obstacles. Perhaps margin 1.2? But map clearance may still be < margin due to obstacles near top. Could also choose a different route: go up left wall then go east a bit lower than top, maybe y = wy1 - margin*2? Or choose path that goes around obstacles. Simpler: use A* with larger margin (e.g., 1.0 or 1.2) and ensure path respects clearance. In earlier attempts we used margin 0.9 and got min_clear ~0.91 for A* path (which passed). That A* path had many points but still collisions later due to dynamic obstacles? Actually earlier attempts with margin 0.9 and A* path gave collisions too due to dynamic obstacles causing stop and then robot stuck near start region, but eventually collided with box 00 maybe after moving along path? In earlier runs, the path had many points and robot moved along but collided with moving objects.
+
+Maybe dynamic obstacle detection is too aggressive (stop for any unmapped within 1.2m). The moving objects may be present near robot at start (maybe moving platform). Stopping repeatedly leads to waiting and then eventually moving forward into static box? Actually collisions with arena_box_00 suggests robot eventually moved forward from start into box 00 because waypoint path not reached and robot turned toward goal (maybe after skipping waypoints due to persistent obstacles). Our code increments waypoint index after 5 consecutive unsafe detections. This may cause robot to skip to later waypoint (goal) prematurely, causing it to drive straight to goal through boxes. Indeed after 5 detections, we skip waypoint, which could be p2 (north). If we skip p2, we go directly to p3 (across top) from start, which is a diagonal line crossing through boxes area. That would cause collision with box 00. Indeed collisions happen early (~18s). So the logic of skipping waypoints is causing collision.
+
+Simplify: Instead of skipping waypoints, we should maybe wait longer or replan. Could just not skip; just wait until obstacle clears. So remove skipping logic. Also maybe increase safe distance threshold for dynamic obstacles (e.g., 0.6 m) to avoid unnecessary stops.
+
+Goal: Use simple perimeter path with sufficient margin, and just stop and wait for dynamic obstacles, not skip.
+
+Implement: Remove _unsafe_counter and skipping. Just stop if dyn_dist < safety_dist (e.g., 0.8) and then wait for a short period after obstacle passes. Also ensure compute_path uses margin high enough to avoid top obstacles. Let's set margin = 1.2 (ensuring clearance). Compute_path will fallback to A* if needed. A* with margin 1.2 may produce path that avoids obstacles.
+
+Implement changes.
+
+<|end|><|start|>assistant<|channel|>commentary<|message|>Let's craft new code.<|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>analysis<|message|>We will produce code with:
+
+- margin = 1.2
+- compute_path with same p2, p3, but if segment_clearance < margin, fallback to a_star_path with same margin.
+- In controller: if dyn_dist < 0.8, stop and set _last_unsafe = t; no skipping.
+- Wait for 0.5 sec after last unsafe before moving again.
+
+Also ensure we don't get stuck indefinite; but should be fine.
+
+Let's implement.<|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|>Now produce code.<|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>commentary<|message|>Let's write final code.<|end|><|start|>assistant<|channel|>commentary<|message|><|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+import math
+import numpy as np
+import heapq
+from collections import deque
+
+def wrap_angle(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+_path = None
+_wp_idx = 0
+_last_unsafe = -1.0
+
+# ---------- perimeter path (left wall → top → goal) ----------
+def compute_path(start, goal):
+    margin = 1.2                         # safety margin from all static objects
+    wx0, wx1, wy0, wy1 = WALLS
+    # points: start → up left wall → across top → goal
+    p1 = (start[0], start[1])
+    p2 = (start[0], wy1 - margin)       # near north wall
+    p3 = (goal[0], wy1 - margin)        # across top at goal's x
+    p4 = (goal[0], goal[1])
+    segs = [(p1, p2), (p2, p3), (p3, p4)]
+    for a, b in segs:
+        if segment_clearance(a, b) < margin:
+            # fallback to grid A* with the same margin
+            return a_star_path(start, goal, margin)
+    return [p1, p2, p3, p4]
+
+def a_star_path(start, goal, margin):
+    res = 0.5
+    wx0, wx1, wy0, wy1 = WALLS
+    xs = np.arange(wx0 + margin, wx1 - margin + 1e-3, res)
+    ys = np.arange(wy0 + margin, wy1 - margin + 1e-3, res)
+
+    def idx_to_pt(i, j):
+        return xs[i], ys[j]
+
+    safe = set()
+    for i, x in enumerate(xs):
+        for j, y in enumerate(ys):
+            if map_clearance(x, y) >= margin:
+                safe.add((i, j))
+
+    def pt_to_idx(p):
+        ix = int(round((p[0] - xs[0]) / res))
+        iy = int(round((p[1] - ys[0]) / res))
+        ix = max(0, min(len(xs) - 1, ix))
+        iy = max(0, min(len(ys) - 1, iy))
+        return ix, iy
+
+    start_idx = pt_to_idx(start)
+    goal_idx = pt_to_idx(goal)
+    open_set = []
+    heapq.heappush(open_set, (0.0, start_idx))
+    came_from = {}
+    g_score = {start_idx: 0.0}
+
+    def heuristic(a, b):
+        ax, ay = idx_to_pt(*a)
+        bx, by = idx_to_pt(*b)
+        return math.hypot(ax - bx, ay - by)
+
+    while open_set:
+        _, current = heapq.heappop(open_set)
+        if current == goal_idx:
+            path = []
+            cur = current
+            while cur != start_idx:
+                path.append(idx_to_pt(*cur))
+                cur = came_from[cur]
+            path.append(idx_to_pt(*start_idx))
+            path.reverse()
+            return path
+        cx, cy = current
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx, ny = cx + dx, cy + dy
+                if (nx, ny) not in safe:
+                    continue
+                p = idx_to_pt(cx, cy)
+                q = idx_to_pt(nx, ny)
+                if segment_clearance(p, q) < margin:
+                    continue
+                tentative_g = g_score[current] + math.hypot(dx, dy) * res
+                if (nx, ny) not in g_score or tentative_g < g_score[(nx, ny)]:
+                    came_from[(nx, ny)] = current
+                    g_score[(nx, ny)] = tentative_g
+                    f = tentative_g + heuristic((nx, ny), goal_idx)
+                    heapq.heappush(open_set, (f, (nx, ny)))
+    return None
+
+# ---------- sensor processing ----------
+def get_dynamic_obstacle(pose):
+    pts = np.vstack([lidar2d_points('front'), lidar2d_points('back')])
+    if pts.size == 0:
+        return None, None
+    world = to_world(pts, pose)
+    unmapped = unmapped_points(world, margin=0.1)
+    if unmapped.shape[0] == 0:
+        return None, None
+    dx = unmapped[:, 0] - pose[0]
+    dy = unmapped[:, 1] - pose[1]
+    dists = np.hypot(dx, dy)
+    mask = dists < 2.0
+    if not np.any(mask):
+        return None, None
+    dists = dists[mask]
+    dx = dx[mask]
+    dy = dy[mask]
+    idx = int(np.argmin(dists))
+    return float(dists[idx]), wrap_angle(math.atan2(dy[idx], dx[idx]) - pose[2])
+
+# ---------- controller ----------
+def controller(t, pose, env):
+    global _path, _wp_idx, _last_unsafe
+    if _path is None:
+        _path = compute_path((START[0], START[1]), (GOAL[0], GOAL[1]))
+        if _path is None:
+            print("DBG", f"No path found at t={t:.2f}s")
+            return 0.0, 0.0, False
+        _wp_idx = 1
+        min_clear = min(segment_clearance(p, q) for p, q in zip(_path, _path[1:]))
+        print("DBG", f"Path pts={len(_path)} min_clear={min_clear:.2f}")
+
+    dyn_dist, dyn_angle = get_dynamic_obstacle(pose)
+    # stop if any unmapped point is closer than safety distance
+    safety_dist = 0.8
+    if dyn_dist is not None and dyn_dist < safety_dist:
+        _last_unsafe = t
+        print("DBG", f"Stop for dyn obs dist={dyn_dist:.2f} ang={dyn_angle:.2f}")
+        return 0.0, 0.0, False
+
+    # brief pause after obstacle cleared
+    if t - _last_unsafe < 0.4:
+        print("DBG", f"Waiting after obstacle dt={t - _last_unsafe:.2f}s")
+        return 0.0, 0.0, False
+
+    if _wp_idx >= len(_path):
+        # alignment at goal
+        e = wrap_angle(GOAL[2] - pose[2])
+        w = clamp(1.5 * e, -0.6, 0.6)
+        v = 0.0
+        aligned = abs(e) < 0.05
+        print("DBG", f"Align e={e:.2f} aligned={aligned}")
+        return v, w, aligned
+
+    tx, ty = _path[_wp_idx]
+    dx = tx - pose[0]
+    dy = ty - pose[1]
+    dist = math.hypot(dx, dy)
+    e = wrap_angle(math.atan2(dy, dx) - pose[2])
+
+    # waypoint transition
+    if dist < 0.35 and _wp_idx < len(_path) - 1:
+        _wp_idx += 1
+        tx, ty = _path[_wp_idx]
+        dx = tx - pose[0]
+        dy = ty - pose[1]
+        dist = math.hypot(dx, dy)
+        e = wrap_angle(math.atan2(dy, dx) - pose[2])
+
+    if abs(e) > 0.35:
+        v = 0.0
+        w = clamp(1.5 * e, -0.8, 0.8)
+    else:
+        v = min(0.6, 0.5 * dist + 0.1)
+        w = clamp(1.5 * e, -0.8, 0.8)
+
+    print("DBG", f"t={t:.2f} wp={_wp_idx} pos=({pose[0]:.2f},{pose[1]:.2f}) e={e:.2f} d={dist:.2f} v={v:.2f} w={w:.2f}")
+    return v, w, False
+
+# ========================= [END EDIT REGION] ===============================
+```<|return|>

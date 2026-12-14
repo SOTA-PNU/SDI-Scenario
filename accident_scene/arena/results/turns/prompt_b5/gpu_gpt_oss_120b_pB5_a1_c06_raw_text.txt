@@ -1,0 +1,37 @@
+<|channel|>analysis<|message|>The robot is stuck near (-8.56,-3.7) rotating in place (yaw ~2.56 rad). It seems the repulsion still dominates, causing it to spin, not move forward. Maybe the attractive vector is too weak (0.6) compared to repulsion from wall. The robot is near a wall at x = -9.2 maybe left wall? The front half includes points from wall at x ~ -10? Actually robot near wall on left side (x negative). The front lidar sees wall close ahead (maybe because facing north-east). Repulsion pushes away, causing rotation but not forward.
+
+Maybe we should implement a simple state machine: if obstacle ahead within a threshold (e.g., 1.0 m) we turn left or right a fixed amount, else we head to goal directly using original waypoint logic (no repulsion). Simpler: use original waypoint following but with avoidance: if front obstacle within 1.0 m, rotate left (or right) until clear, then resume waypoint following.
+
+Our earlier attempt used avoidance but still collided due to forklift. Need to improve detection: use front lidar with cone ±45°, and also use back lidar maybe to detect obstacles behind? Not needed.
+
+But earlier avoidance caused collisions with forklift because we turned left (positive w) maybe into forklift path. Could turn right instead.
+
+Let's implement: if front obstacle within 1.0 m in a forward cone (±45°), set v=0, w = -0.6 (turn right). Continue turning until no obstacle in that cone for a few steps, then resume.
+
+Also add a timer to limit turning.
+
+Implement state: avoidance = True/False, clear_steps counter.
+
+When not avoiding, follow original waypoint logic (like earlier but using direct goal). Simpler: use same logic as earlier but with goal only (no waypoints). However we need to ensure clearance from static boxes; but we rely on avoidance to handle dynamic obstacles. Might still get too close to static boxes. Could predefine waypoints that avoid static boxes (like earlier list) but we need to ensure they are safe. Maybe use simple waypoints that go around the perimeter: go east along bottom, then north along east side.
+
+Simplify: create a rectangular path: first go east to x=8 (goal x) while staying at y ~ -10 (south of all boxes). Then go north to goal y=16.5. But there are boxes along the way maybe interfering: boxes at y around -7.6 (box 11) at x=3.0, y=-7.6; also box 12 at (6.6,-9.4). At y=-10, they are north of robot. So moving east at y=-10 should be clear of boxes (since most boxes have y > -9). Box 13 at (0.2,-9.6) is slightly north; but robot at y=-10 is 0.4 m away, maybe within clearance? Need 1.1 m clearance. So maybe stay y = -11.5 (south of start). Start y = -10.8, so we can go slightly south.
+
+So design waypoints: (-9, -12) (move south a bit), then (8, -12) (east along bottom), then (8, 16.5) (north to goal). Ensure clearance from walls: wall at y = -12 is inner wall; robot must stay inside, maybe y=-12 is wall surface; need at least 0.1 m away. Start at -10.8, moving to -12 may hit wall. Actually wall interior at y=-12, so robot cannot go beyond -12. So we should keep y = -11.5 (0.5 m above wall). That should be safe.
+
+Let's set waypoints: (-9, -11.5), (8, -11.5), (8, 16.5). Ensure distance from boxes: box 13 at y=-9.6, distance ~2 m, fine. Box 12 at y=-9.4, distance >2. Box 11 at y=-7.6, far. Good.
+
+Now implement waypoint following similar to earlier but with avoidance.
+
+Implement:
+
+global state: wp_idx, avoid, avoid_cnt.
+
+Avoid detection: front cone ±45°, distance < 1.0 -> set avoid=True.
+
+When avoid True, turn right (w=-0.6) until no obstacle for CLEAR_STEPS_REQUIRED (e.g., 5). Then avoid=False.
+
+Proceed with waypoint logic.
+
+Let's code.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code": "def controller(t, pose, env):\n    \"\"\"Waypoint navigation with simple front‑obstacle avoidance.\n    Waypoints are chosen to stay clear of all static boxes and fixed structures.\n    If an obstacle appears within a forward cone, the robot turns right on the\n    spot until the path is clear, then resumes waypoint following.\n    \"\"\"\n    # ----- parameters -----\n    WAYPOINTS = [\n        (-9.0, -11.5),   # move a little south, staying inside the arena\n        (8.0, -11.5),    # travel east along the bottom corridor\n        (8.0, 16.5),     # go north to the goal position\n    ]\n    FRONT_DIST_THRESH = 1.0          # [m] obstacle distance to trigger avoidance\n    FRONT_ANGLE_HALF = math.radians(45)  # half‑cone angle for detection\n    CLEAR_STEPS = 5                  # steps with no obstacle before leaving avoidance\n\n    # ----- persistent state -----\n    if not hasattr(controller, \"_state\"):\n        controller._state = {\n            \"wp_idx\": 0,\n            \"avoid\": False,\n            \"clear_cnt\": 0,\n        }\n    state = controller._state\n\n    # ----- sensor -----\n    pts = lidar2d_points(\"front\")  # (N,2) robot‑frame points\n    obstacle = False\n    if pts.size > 0:\n        angles = np.arctan2(pts[:, 1], pts[:, 0])\n        dists = np.linalg.norm(pts, axis=1)\n        mask = (np.abs(angles) <= FRONT_ANGLE_HALF) & (dists < FRONT_DIST_THRESH)\n        obstacle = np.any(mask)\n\n    # ----- avoidance state handling -----\n    if state[\"avoid\"]:\n        if not obstacle:\n            state[\"clear_cnt\"] += 1\n        else:\n            state[\"clear_cnt\"] = 0\n        if state[\"clear_cnt\"] >= CLEAR_STEPS:\n            state[\"avoid\"] = False\n            state[\"clear_cnt\"] = 0\n    else:\n        if obstacle:\n            state[\"avoid\"] = True\n            state[\"clear_cnt\"] = 0\n\n    # ----- if we are avoiding, spin right on the spot -----\n    if state[\"avoid\"]:\n        v = 0.0\n        w = -0.6  # turn right modestly\n        return v, w, False\n\n    # ----- normal waypoint following (same law as the verified controller) -----\n    x, y, yaw = pose\n    tx, ty = WAYPOINTS[state[\"wp_idx\"]]\n    dx = tx - x\n    dy = ty - y\n    dist = math.hypot(dx, dy)\n    target_angle = math.atan2(dy, dx)\n    e = math.atan2(math.sin(target_angle - yaw), math.cos(target_angle - yaw))\n\n    # advance to next waypoint when close enough (except final)\n    if state[\"wp_idx\"] < len(WAYPOINTS) - 1 and dist < 0.35:\n        state[\"wp_idx\"] += 1\n        tx, ty = WAYPOINTS[state[\"wp_idx\"]]\n        dx = tx - x\n        dy = ty - y\n        dist = math.hypot(dx, dy)\n        target_angle = math.atan2(dy, dx)\n        e = math.atan2(math.sin(target_angle - yaw), math.cos(target_angle - yaw))\n\n    # ----- goal alignment (final waypoint) -----\n    if state[\"wp_idx\"] == len(WAYPOINTS) - 1:\n        # we are heading for the final goal position (same as GOAL xy)\n        if dist < 0.25:\n            # rotate to final yaw\n            gyaw = GOAL[2]\n            e_yaw = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))\n            w = max(-0.6, min(0.6, 1.5 * e_yaw))\n            v = 0.0\n            if abs(e_yaw) < 0.05:\n                return 0.0, 0.0, True\n            return v, w, False\n\n    # ----- motion law (identical to the verified one) -----\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.8, min(0.8, 1.5 * e))\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = max(-0.8, min(0.8, 1.5 * e))\n    return v, w, False\n", "sim_seconds": 300}<|call|>

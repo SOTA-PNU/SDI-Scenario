@@ -1,0 +1,323 @@
+<|channel|>analysis<|message|>We need to produce code for controller that plans path and uses choose_command. Must use sensors for dynamic obstacles. Implement a simple path planning: use A* on grid? Could use greedy: go straight to goal while checking segment clearance; if blocked, find a waypoint around obstacle using simple sampling.
+
+Simplify: Use visibility graph: sample points around obstacles? Too heavy.
+
+Alternative: Use simple bug algorithm: follow wall when obstacle ahead.
+
+But requirement: path must be computed using map functions and segment_clearance; we can compute a polyline path from start to goal using a simple heuristic: use straight line; if segment_clearance insufficient, try to go around by adding intermediate waypoint offset perpendicular to obstacle.
+
+Simplify: iterative approach: start = current pose; goal = GOAL[:2]; path = [start]; while not close to goal: attempt direct segment to goal; if clearance >= 0.5? Actually need segment_clearance >= 0.5? The check_path uses margin 0.25 meaning clearance - 0.25 >=0.25 => clearance >=0.5. So segment_clearance must be >=0.5. Use segment_clearance(current, goal). If ok, add goal and break. Else, find a detour point: compute vector from current to goal, find perpendicular direction left/right, step some distance (e.g., 1.0 m) and test segment to that point and then to goal. Choose direction with higher clearance.
+
+Implement loop with max iterations.
+
+Store global path and current waypoint index.
+
+In controller, if path not computed, compute once using current pose as start.
+
+Then follow path: target point = next waypoint; compute follow command using formulas given, then call choose_command(v_follow, w_follow, target_xy). Return that.
+
+Also need to handle waiting for moving objects crossing path: The choose_command will handle via check_motion etc. We must ensure that if moving object lies on segment between current pose and target, choose_command may stop. That's fine.
+
+Implement global variables: _path (list of (x,y)), _next_idx.
+
+Add debug prints.
+
+Implement helper functions: compute_path(start, goal). Use while loop up to 20 waypoints.
+
+Pseudo:
+
+def compute_path(start, goal):
+    points=[start]
+    cur=start
+    for _ in range(20):
+        if segment_clearance(cur, goal) >= 0.5:
+            points.append(goal)
+            break
+        # try offsets
+        dx=goal[0]-cur[0]; dy=goal[1]-cur[1]; dist=math.hypot(dx,dy)
+        if dist==0: break
+        # unit perp
+        ux, uy = -dy/dist, dx/dist
+        # try left/right offsets at distance step = 1.0
+        candidates=[]
+        for sign in (1,-1):
+            cand=(cur[0]+sign*ux*1.0, cur[1]+sign*uy*1.0)
+            # ensure within map bounds maybe
+            if segment_clearance(cur, cand)>=0.5 and segment_clearance(cand, goal)>=0.5:
+                candidates.append((cand, segment_clearance(cur,cand)+segment_clearance(cand,goal)))
+        if not candidates:
+            # try smaller offset
+            step=0.5
+            for sign in (1,-1):
+                cand=(cur[0]+sign*ux*step, cur[1]+sign*uy*step)
+                if segment_clearance(cur,cand)>=0.5:
+                    candidates.append((cand, segment_clearance(cur,cand)))
+        if not candidates:
+            # fallback: break
+            points.append(goal)
+            break
+        # choose candidate with max clearance sum
+        cand,_=max(candidates, key=lambda x:x[1])
+        points.append(cand)
+        cur=cand
+    else:
+        points.append(goal)
+    # verify whole path
+    res=check_path(points)
+    if res["first_bad_segment"] is None and res["min_gap_map"]>=0.25:
+        return points
+    else:
+        # fallback to direct path? return points anyway
+        return points
+
+Will need to import segment_clearance, check_path from base (already in scope).
+
+In controller:
+
+global _path, _wp_idx, _replan_needed
+
+if not hasattr(controller, "initialized"):
+    compute path from current pose[:2] to GOAL[:2]; store; set idx=1 (next waypoint)
+    controller.initialized=True
+
+If done: check distance to goal <=0.5 and yaw alignment as per spec; but that logic is handled by higher-level? Actually we must implement alignment logic ourselves per spec: they described to use choose_command for alignment when near goal.
+
+Thus controller must implement the described logic: compute dist to goal, e_yaw, etc.
+
+Implementation:
+
+x,y,yaw = pose; goal_x, goal_y, goal_yaw = GOAL
+
+d_goal = math.hypot(goal_x - x, goal_y - y)
+
+if d_goal <= 0.5:
+    e_yaw = wrap(goal_yaw - yaw)
+    if abs(e_yaw) > 0.15:
+        v,w,_ = choose_command(0.0, clamp(1.5*e_yaw, -0.4,0.4), (goal_x, goal_y))
+        return v,w,False
+    else:
+        v,w,_ = choose_command(0.0,0.0,(goal_x,goal_y))
+        # if both zero, done
+        if v==0.0 and w==0.0:
+            return 0.0,0.0,True
+        else:
+            return v,w,False
+
+Otherwise follow path:
+
+# find current target waypoint: while idx < len(_path) and distance to waypoint <=0.35: idx+=1
+
+target = _path[_wp_idx]
+
+# compute follow command as per spec:
+
+dx = target[0]-x; dy = target[1]-y
+
+dist = math.hypot(dx,dy)
+
+e = wrap(math.atan2(dy,dx)-yaw)
+
+if abs(e) > 0.35:
+    v_follow = 0.0
+    w_follow = clamp(1.5*e, -0.4,0.4)
+else:
+    v_follow = min(0.3, 0.5*dist+0.1)
+    w_follow = clamp(1.5*e, -0.4,0.4)
+
+v,w,info = choose_command(v_follow, w_follow, target)
+
+return v,w,False
+
+Need helper wrap, clamp.
+
+Define clamp = lambda val, lo, hi: max(lo, min(hi, val))
+
+Define wrap as given.
+
+Add debug prints maybe.
+
+Edge: replan if path blocked by moving object? Not needed; choose_command will stop.
+
+Implement.
+
+Now produce code block.
+
+<|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+
+import math
+
+# helper utilities
+def wrap(a):
+    """wrap angle to [-pi, pi]"""
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+# global state for path planning
+_PATH = None          # list of (x, y) waypoints including start and goal
+_WP_IDX = 1           # index of next waypoint to head for
+_REPLAN = False       # flag to trigger replanning (e.g., if path becomes invalid)
+
+
+def _plan_path(start_xy, goal_xy):
+    """
+    Simple incremental planner.
+    Tries straight segment; if insufficient clearance, adds a detour point
+    perpendicular to the line to the goal.  Repeats until a feasible polyline
+    is found or a max iteration count is hit.
+    """
+    max_iters = 30
+    step = 1.0          # detour offset distance (m)
+    points = [start_xy]
+    cur = start_xy
+
+    for _ in range(max_iters):
+        # direct segment clearance?
+        if segment_clearance(cur, goal_xy) >= 0.5:
+            points.append(goal_xy)
+            break
+
+        # direction to goal
+        dx = goal_xy[0] - cur[0]
+        dy = goal_xy[1] - cur[1]
+        dist = math.hypot(dx, dy)
+        if dist == 0:
+            points.append(goal_xy)
+            break
+
+        # unit perpendicular vectors
+        ux, uy = -dy / dist, dx / dist
+
+        # try left and right detours
+        candidates = []
+        for sign in (1, -1):
+            cand = (cur[0] + sign * ux * step, cur[1] + sign * uy * step)
+            # both legs must be clear enough
+            if (segment_clearance(cur, cand) >= 0.5 and
+                    segment_clearance(cand, goal_xy) >= 0.5):
+                clearance_sum = (segment_clearance(cur, cand) +
+                                 segment_clearance(cand, goal_xy))
+                candidates.append((cand, clearance_sum))
+
+        # if none works, shrink step and retry once
+        if not candidates:
+            step_small = 0.5
+            for sign in (1, -1):
+                cand = (cur[0] + sign * ux * step_small,
+                        cur[1] + sign * uy * step_small)
+                if segment_clearance(cur, cand) >= 0.5:
+                    candidates.append((cand,
+                                      segment_clearance(cur, cand)))
+
+        # no viable detour → give up and head straight anyway
+        if not candidates:
+            points.append(goal_xy)
+            break
+
+        # pick candidate with best clearance sum
+        cand, _ = max(candidates, key=lambda x: x[1])
+        points.append(cand)
+        cur = cand
+
+    else:
+        # max iterations exceeded – just append goal
+        points.append(goal_xy)
+
+    # final validation
+    chk = check_path(points)
+    if chk["first_bad_segment"] is None and chk["min_gap_map"] >= 0.25:
+        return points
+    # if validation fails, fall back to direct line (will be handled by choose_command)
+    return [start_xy, goal_xy]
+
+
+def controller(t, pose, env):
+    """Main controller: path planning + waypoint following with safety chooser."""
+    global _PATH, _WP_IDX, _REPLAN
+
+    # update debug timestamp
+    _BASE_DBG_STATE["t"] = t
+
+    # record pose history for tracking (handled outside)
+    _BASE_POSES.append((t, pose[0], pose[1], pose[2]))
+    while _BASE_POSES and t - _BASE_POSES[0][0] > 1.0:
+        _BASE_POSES.pop(0)
+
+    # ------------------------------------------------------------
+    # 1) Path planning (once, or when replanning is needed)
+    # ------------------------------------------------------------
+    if _PATH is None or _REPLAN:
+        start_xy = (pose[0], pose[1])
+        goal_xy = (GOAL[0], GOAL[1])
+        _PATH = _plan_path(start_xy, goal_xy)
+        _WP_IDX = 1          # first waypoint after start
+        _REPLAN = False
+        print(f"DBG path planned with {len(_PATH)} points")
+
+    # ------------------------------------------------------------
+    # 2) Goal alignment / termination logic (as described in spec)
+    # ------------------------------------------------------------
+    x, y, yaw = pose
+    goal_x, goal_y, goal_yaw = GOAL
+    d_goal = math.hypot(goal_x - x, goal_y - y)
+
+    if d_goal <= 0.5:
+        # align yaw
+        e_yaw = wrap(goal_yaw - yaw)
+        if abs(e_yaw) > 0.15:
+            v, w, _ = choose_command(
+                0.0,
+                clamp(1.5 * e_yaw, -0.4, 0.4),
+                (goal_x, goal_y),
+            )
+            return v, w, False
+        else:
+            v, w, info = choose_command(0.0, 0.0, (goal_x, goal_y))
+            # succeed only when chooser returns a true stop (v==w==0)
+            if v == 0.0 and w == 0.0:
+                return 0.0, 0.0, True
+            return v, w, False
+
+    # ------------------------------------------------------------
+    # 3) Follow the planned waypoint path
+    # ------------------------------------------------------------
+    # advance waypoint index if we are close enough
+    while _WP_IDX < len(_PATH):
+        wp = _PATH[_WP_IDX]
+        if math.hypot(wp[0] - x, wp[1] - y) <= 0.35:
+            _WP_IDX += 1
+        else:
+            break
+
+    # safety: if we ran out of waypoints, head directly to goal
+    if _WP_IDX >= len(_PATH):
+        target_xy = (goal_x, goal_y)
+    else:
+        target_xy = _PATH[_WP_IDX]
+
+    # compute follow command (v_follow, w_follow) per spec
+    dx = target_xy[0] - x
+    dy = target_xy[1] - y
+    dist = math.hypot(dx, dy)
+    e = wrap(math.atan2(dy, dx) - yaw)
+
+    if abs(e) > 0.35:
+        v_follow = 0.0
+        w_follow = clamp(1.5 * e, -0.4, 0.4)
+    else:
+        v_follow = min(0.3, 0.5 * dist + 0.1)
+        w_follow = clamp(1.5 * e, -0.4, 0.4)
+
+    # let the safety chooser decide the final command
+    v, w, _ = choose_command(v_follow, w_follow, target_xy)
+
+    return v, w, False
+
+
+# ========================= [END EDIT REGION] ===============================
+```<|return|>

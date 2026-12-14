@@ -1,0 +1,644 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-8d7036daa0656e60",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\n# ===========================================================================\\ndef plan_path(start_xy, goal_xy, clearance_m):\\n    \\\"\\\"\\\"\\n    Deterministic grid A* planner.\\n    * Cell size 0.1\\u202fm for sufficient resolution.\\n    * A cell is free if its centre clearance \\u2265 clearance_m.\\n    * Edge between two cells (or start/goal) is allowed only if the straight\\n      segment clearance \\u2265 clearance_m (checked via segment_clearance).\\n    * After a path is found it is simplified by repeatedly skipping intermediate\\n      vertices while the direct segment stays clearance\\u2011valid.\\n    Returns a list of (x, y) points (including the exact start and goal positions\\n    if they are within clearance).  If no path is found, returns None.\\n    \\\"\\\"\\\"\\n    import math, heapq, numpy as np\\n\\n    # --- direct connection shortcut ------------------------------------------------\\n    if segment_clearance(start_xy, goal_xy) >= clearance_m:\\n        return [tuple(start_xy), tuple(goal_xy)]\\n\\n    step = 0.1  # grid resolution (meters)\\n    wx0, wx1, wy0, wy1 = WALLS\\n\\n    # generate free cells (centre must satisfy clearance)\\n    xs = np.arange(wx0, wx1 + step, step)\\n    ys = np.arange(wy0, wy1 + step, step)\\n    free_pts = []\\n    grid_index = {}\\n    for ix, x in enumerate(xs):\\n        for iy, y in enumerate(ys):\\n            if map_clearance(float(x), float(y)) >= clearance_m:\\n                idx = len(free_pts)\\n                free_pts.append((float(x), float(y)))\\n                grid_index[(ix, iy)] = idx\\n    free_pts = np.array(free_pts, dtype=np.float64)\\n\\n    # helper to test edge clearance\\n    def edge_ok(p, q):\\n        return segment_clearance(p, q) >= clearance_m\\n\\n    # indices for start / goal (added after free cells)\\n    start_idx = len(free_pts)\\n    goal_idx = start_idx + 1\\n    points = np.vstack([free_pts, start_xy, goal_xy])\\n\\n    # 8\\u2011connectivity offsets (deterministic order: top\\u2011left to bottom\\u2011right)\\n    neigh_offsets = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if not (dx == 0 and dy == 0)]\\n\\n    def neighbors(idx):\\n        if idx == start_idx:\\n            # connect start to any free cell (and directly to goal) that is clear\\n            for i, pt in enumerate(free_pts):\\n                if edge_ok(start_xy, pt):\\n                    yield i\\n            if edge_ok(start_xy, goal_xy):\\n                yield goal_idx\\n        elif idx == goal_idx:\\n            for i, pt in enumerate(free_pts):\\n                if edge_ok(goal_xy, pt):\\n                    yield i\\n        else:\\n            # idx refers to a free cell\\n            ix = int(round((points[idx][0] - wx0) / step))\\n            iy = int(round((points[idx][1] - wy0) / step))\\n            for dx, dy in neigh_offsets:\\n                nkey = (ix + dx, iy + dy)\\n                nidx = grid_index.get(nkey)\\n                if nidx is not None and edge_ok(points[idx], points[nidx]):\\n                    yield nidx\\n            # optional direct links to start / goal\\n            if edge_ok(points[idx], start_xy):\\n                yield start_idx\\n            if edge_ok(points[idx], goal_xy):\\n                yield goal_idx\\n\\n    # A* search\\n    goal_pt = points[goal_idx]\\n    open_set = [(0.0, 0.0, start_idx)]  # (f, g, node)\\n    heapq.heapify(open_set)\\n    came_from = {}\\n    g_score = {start_idx: 0.0}\\n    closed = set()\\n\\n    while open_set:\\n        _, cur_g, current = heapq.heappop(open_set)\\n        if current in closed:\\n            continue\\n        if current == goal_idx:\\n            # reconstruct path indices\\n            path_idx = [goal_idx]\\n            while path_idx[-1] != start_idx:\\n                path_idx.append(came_from[path_idx[-1]])\\n            path_idx.reverse()\\n            raw_path = [tuple(points[i]) for i in path_idx]\\n            # ---- simplification: keep furthest visible vertex ----\\n            simplified = [raw_path[0]]\\n            i = 0\\n            while i < len(raw_path) - 1:\\n                furthest = i + 1\\n                for j in range(len(raw_path) - 1, i, -1):\\n                    if edge_ok(raw_path[i], raw_path[j]):\\n                        furthest = j\\n                        break\\n                simplified.append(raw_path[furthest])\\n                i = furthest\\n            return simplified\\n        closed.add(current)\\n        for nb in neighbors(current):\\n            if nb in closed:\\n                continue\\n            tentative_g = cur_g + math.hypot(points[nb][0] - points[current][0],\\n                                            points[nb][1] - points[current][1])\\n            if nb not in g_score or tentative_g < g_score[nb] - 1e-12:\\n                g_score[nb] = tentative_g\\n                f = tentative_g + math.hypot(goal_pt[0] - points[nb][0], goal_pt[1] - points[nb][1])\\n                heapq.heappush(open_set, (f, tentative_g, nb))\\n                came_from[nb] = current\\n    # no path found\\n    return None\\n\\n\\ndef lookahead_target(path, pose):\\n    \\\"\\\"\\\"Return a point on *path* 0.3\\u20132.0\\u202fm ahead of the robot projection.\\n    If the remaining path from the projection is shorter than 0.3\\u202fm, the last\\n    point of the path (goal) is returned.  The base will later guard the point.\\n    \\\"\\\"\\\"\\n    proj = _base_loop_projection(path, pose[:2], _BASE_LOOP_ST[\\\"path_progress_s\\\"])\\n    s = proj[\\\"s\\\"]\\n    total = proj[\\\"total\\\"]\\n    remaining = total - s\\n    if remaining < 0.3:\\n        target_s = total\\n    else:\\n        ahead = max(0.3, min(2.0, remaining))\\n        target_s = s + ahead\\n    return _base_loop_point_at_s(path, target_s)\\n\\n\\ndef follow_cmd(pose, target_xy):\\n    \\\"\\\"\\\"Pure\\u2011pursuit controller as specified.\\n    Returns (v, w) before clipping.\\n    \\\"\\\"\\\"\\n    import math\\n    dx = target_xy[0] - pose[0]\\n    dy = target_xy[1] - pose[1]\\n    dist = math.hypot(dx, dy)\\n    angle_to_target = math.atan2(dy, dx)\\n    e = angle_to_target - pose[2]\\n    e = math.atan2(math.sin(e), math.cos(e))  # wrap to [-\\u03c0, \\u03c0]\\n    if abs(e) > 0.35:\\n        v = 0.0\\n    else:\\n        v = min(0.3, 0.5 * dist + 0.1)\\n    w = max(-0.4, min(0.4, 1.5 * e))\\n    return v, w\\n\\n\\ndef controller(t, pose, env): return _base_control_loop(t, pose, env)\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\ndef plan_path(start_xy, goal_xy, clearance_m):\n    \"\"\"\n    Deterministic grid A* planner.\n    * Cell size 0.1 m for sufficient resolution.\n    * A cell is free if its centre clearance ≥ clearance_m.\n    * Edge between two cells (or start/goal) is allowed only if the straight\n      segment clearance ≥ clearance_m (checked via segment_clearance).\n    * After a path is found it is simplified by repeatedly skipping intermediate\n      vertices while the direct segment stays clearance‑valid.\n    Returns a list of (x, y) points (including the exact start and goal positions\n    if they are within clearance).  If no path is found, returns None.\n    \"\"\"\n    import math, heapq, numpy as np\n\n    # --- direct connection shortcut ------------------------------------------------\n    if segment_clearance(start_xy, goal_xy) >= clearance_m:\n        return [tuple(start_xy), tuple(goal_xy)]\n\n    step = 0.1  # grid resolution (meters)\n    wx0, wx1, wy0, wy1 = WALLS\n\n    # generate free cells (centre must satisfy clearance)\n    xs = np.arange(wx0, wx1 + step, step)\n    ys = np.arange(wy0, wy1 + step, step)\n    free_pts = []\n    grid_index = {}\n    for ix, x in enumerate(xs):\n        for iy, y in enumerate(ys):\n            if map_clearance(float(x), float(y)) >= clearance_m:\n                idx = len(free_pts)\n                free_pts.append((float(x), float(y)))\n                grid_index[(ix, iy)] = idx\n    free_pts = np.array(free_pts, dtype=np.float64)\n\n    # helper to test edge clearance\n    def edge_ok(p, q):\n        return segment_clearance(p, q) >= clearance_m\n\n    # indices for start / goal (added after free cells)\n    start_idx = len(free_pts)\n    goal_idx = start_idx + 1\n    points = np.vstack([free_pts, start_xy, goal_xy])\n\n    # 8‑connectivity offsets (deterministic order: top‑left to bottom‑right)\n    neigh_offsets = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if not (dx == 0 and dy == 0)]\n\n    def neighbors(idx):\n        if idx == start_idx:\n            # connect start to any free cell (and directly to goal) that is clear\n            for i, pt in enumerate(free_pts):\n                if edge_ok(start_xy, pt):\n                    yield i\n            if edge_ok(start_xy, goal_xy):\n                yield goal_idx\n        elif idx == goal_idx:\n            for i, pt in enumerate(free_pts):\n                if edge_ok(goal_xy, pt):\n                    yield i\n        else:\n            # idx refers to a free cell\n            ix = int(round((points[idx][0] - wx0) / step))\n            iy = int(round((points[idx][1] - wy0) / step))\n            for dx, dy in neigh_offsets:\n                nkey = (ix + dx, iy + dy)\n                nidx = grid_index.get(nkey)\n                if nidx is not None and edge_ok(points[idx], points[nidx]):\n                    yield nidx\n            # optional direct links to start / goal\n            if edge_ok(points[idx], start_xy):\n                yield start_idx\n            if edge_ok(points[idx], goal_xy):\n                yield goal_idx\n\n    # A* search\n    goal_pt = points[goal_idx]\n    open_set = [(0.0, 0.0, start_idx)]  # (f, g, node)\n    heapq.heapify(open_set)\n    came_from = {}\n    g_score = {start_idx: 0.0}\n    closed = set()\n\n    while open_set:\n        _, cur_g, current = heapq.heappop(open_set)\n        if current in closed:\n            continue\n        if current == goal_idx:\n            # reconstruct path indices\n            path_idx = [goal_idx]\n            while path_idx[-1] != start_idx:\n                path_idx.append(came_from[path_idx[-1]])\n            path_idx.reverse()\n            raw_path = [tuple(points[i]) for i in path_idx]\n            # ---- simplification: keep furthest visible vertex ----\n            simplified = [raw_path[0]]\n            i = 0\n            while i < len(raw_path) - 1:\n                furthest = i + 1\n                for j in range(len(raw_path) - 1, i, -1):\n                    if edge_ok(raw_path[i], raw_path[j]):\n                        furthest = j\n                        break\n                simplified.append(raw_path[furthest])\n                i = furthest\n            return simplified\n        closed.add(current)\n        for nb in neighbors(current):\n            if nb in closed:\n                continue\n            tentative_g = cur_g + math.hypot(points[nb][0] - points[current][0],\n                                            points[nb][1] - points[current][1])\n            if nb not in g_score or tentative_g < g_score[nb] - 1e-12:\n                g_score[nb] = tentative_g\n                f = tentative_g + math.hypot(goal_pt[0] - points[nb][0], goal_pt[1] - points[nb][1])\n                heapq.heappush(open_set, (f, tentative_g, nb))\n                came_from[nb] = current\n    # no path found\n    return None\n\n\ndef lookahead_target(path, pose):\n    \"\"\"Return a point on *path* 0.3–2.0 m ahead of the robot projection.\n    If the remaining path from the projection is shorter than 0.3 m, the last\n    point of the path (goal) is returned.  The base will later guard the point.\n    \"\"\"\n    proj = _base_loop_projection(path, pose[:2], _BASE_LOOP_ST[\"path_progress_s\"])\n    s = proj[\"s\"]\n    total = proj[\"total\"]\n    remaining = total - s\n    if remaining < 0.3:\n        target_s = total\n    else:\n        ahead = max(0.3, min(2.0, remaining))\n        target_s = s + ahead\n    return _base_loop_point_at_s(path, target_s)\n\n\ndef follow_cmd(pose, target_xy):\n    \"\"\"Pure‑pursuit controller as specified.\n    Returns (v, w) before clipping.\n    \"\"\"\n    import math\n    dx = target_xy[0] - pose[0]\n    dy = target_xy[1] - pose[1]\n    dist = math.hypot(dx, dy)\n    angle_to_target = math.atan2(dy, dx)\n    e = angle_to_target - pose[2]\n    e = math.atan2(math.sin(e), math.cos(e))  # wrap to [-π, π]\n    if abs(e) > 0.35:\n        v = 0.0\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n    w = max(-0.4, min(0.4, 1.5 * e))\n    return v, w\n\n\ndef controller(t, pose, env): return _base_control_loop(t, pose, env)\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 1,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB525_a1_t2_test01",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "timeout",
+          "detail": "final_dist=13.472m (tol 0.75), yaw_err=0.375rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": true,
+          "reason": null,
+          "detail": "collision_count=0, partners=[]"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 13.4713,
+        "final_dist_m": 13.4722,
+        "final_yaw_err_rad": 0.3749,
+        "final_pose": [
+          4.7489,
+          3.4259,
+          1.3887
+        ],
+        "collision_count": 0,
+        "collision_partners": [],
+        "first_collision_t": null,
+        "contact_all_links": true,
+        "collision_robot_links": [],
+        "sim_time_s": 601.0,
+        "wall_time_s": 679.3,
+        "frames": 36060
+      },
+      "aborted_after_collision": false,
+      "seed": 42,
+      "_wall_s": 701.3
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        7.8,
+        -4.36,
+        -6.239,
+        0.776
+      ],
+      [
+        15.6,
+        1.15,
+        -0.708,
+        0.813
+      ],
+      [
+        23.4,
+        4.682,
+        3.248,
+        1.172
+      ],
+      [
+        31.2,
+        4.702,
+        3.297,
+        1.188
+      ],
+      [
+        39.0,
+        4.705,
+        3.304,
+        1.191
+      ],
+      [
+        46.8,
+        4.708,
+        3.312,
+        1.194
+      ],
+      [
+        54.6,
+        4.711,
+        3.319,
+        1.197
+      ],
+      [
+        62.4,
+        4.714,
+        3.326,
+        1.199
+      ],
+      [
+        70.2,
+        4.717,
+        3.334,
+        1.202
+      ],
+      [
+        78.0,
+        4.72,
+        3.341,
+        1.205
+      ],
+      [
+        85.8,
+        4.723,
+        3.348,
+        1.208
+      ],
+      [
+        93.6,
+        4.726,
+        3.356,
+        1.211
+      ],
+      [
+        101.4,
+        4.728,
+        3.363,
+        1.214
+      ],
+      [
+        109.2,
+        4.731,
+        3.371,
+        1.217
+      ],
+      [
+        117.0,
+        4.734,
+        3.378,
+        1.22
+      ],
+      [
+        124.8,
+        4.737,
+        3.385,
+        1.224
+      ],
+      [
+        132.6,
+        4.739,
+        3.393,
+        1.227
+      ],
+      [
+        140.4,
+        4.739,
+        3.391,
+        1.229
+      ],
+      [
+        148.2,
+        4.74,
+        3.394,
+        1.233
+      ],
+      [
+        156.0,
+        4.739,
+        3.392,
+        1.236
+      ],
+      [
+        163.8,
+        4.74,
+        3.394,
+        1.241
+      ],
+      [
+        171.6,
+        4.741,
+        3.396,
+        1.246
+      ],
+      [
+        179.4,
+        4.74,
+        3.394,
+        1.251
+      ],
+      [
+        187.2,
+        4.74,
+        3.396,
+        1.258
+      ],
+      [
+        195.0,
+        4.741,
+        3.398,
+        1.266
+      ],
+      [
+        202.8,
+        4.742,
+        3.399,
+        1.274
+      ],
+      [
+        210.6,
+        4.742,
+        3.401,
+        1.284
+      ],
+      [
+        218.4,
+        4.744,
+        3.406,
+        1.294
+      ],
+      [
+        226.2,
+        4.744,
+        3.407,
+        1.302
+      ],
+      [
+        234.0,
+        4.744,
+        3.408,
+        1.31
+      ],
+      [
+        241.8,
+        4.744,
+        3.409,
+        1.317
+      ],
+      [
+        249.6,
+        4.745,
+        3.41,
+        1.323
+      ],
+      [
+        257.4,
+        4.745,
+        3.41,
+        1.329
+      ],
+      [
+        265.2,
+        4.745,
+        3.411,
+        1.335
+      ],
+      [
+        273.0,
+        4.746,
+        3.416,
+        1.34
+      ],
+      [
+        280.8,
+        4.746,
+        3.417,
+        1.345
+      ],
+      [
+        288.6,
+        4.747,
+        3.417,
+        1.349
+      ],
+      [
+        296.4,
+        4.747,
+        3.417,
+        1.352
+      ],
+      [
+        304.2,
+        4.747,
+        3.418,
+        1.355
+      ],
+      [
+        312.0,
+        4.747,
+        3.418,
+        1.359
+      ],
+      [
+        319.8,
+        4.747,
+        3.418,
+        1.362
+      ],
+      [
+        327.6,
+        4.747,
+        3.419,
+        1.364
+      ],
+      [
+        335.4,
+        4.747,
+        3.419,
+        1.366
+      ],
+      [
+        343.2,
+        4.747,
+        3.419,
+        1.368
+      ],
+      [
+        351.0,
+        4.747,
+        3.42,
+        1.371
+      ],
+      [
+        358.8,
+        4.747,
+        3.42,
+        1.373
+      ],
+      [
+        366.6,
+        4.747,
+        3.42,
+        1.375
+      ],
+      [
+        374.4,
+        4.748,
+        3.42,
+        1.375
+      ],
+      [
+        382.2,
+        4.748,
+        3.421,
+        1.376
+      ],
+      [
+        390.0,
+        4.748,
+        3.421,
+        1.378
+      ],
+      [
+        397.8,
+        4.748,
+        3.421,
+        1.378
+      ],
+      [
+        405.6,
+        4.748,
+        3.421,
+        1.379
+      ],
+      [
+        413.4,
+        4.748,
+        3.421,
+        1.38
+      ],
+      [
+        421.2,
+        4.748,
+        3.422,
+        1.381
+      ],
+      [
+        429.0,
+        4.748,
+        3.422,
+        1.381
+      ],
+      [
+        436.8,
+        4.748,
+        3.422,
+        1.381
+      ],
+      [
+        444.6,
+        4.748,
+        3.422,
+        1.382
+      ],
+      [
+        452.4,
+        4.748,
+        3.422,
+        1.383
+      ],
+      [
+        460.2,
+        4.748,
+        3.423,
+        1.383
+      ],
+      [
+        468.0,
+        4.748,
+        3.423,
+        1.383
+      ],
+      [
+        475.8,
+        4.748,
+        3.423,
+        1.384
+      ],
+      [
+        483.6,
+        4.748,
+        3.423,
+        1.385
+      ],
+      [
+        491.4,
+        4.748,
+        3.423,
+        1.385
+      ],
+      [
+        499.2,
+        4.748,
+        3.424,
+        1.386
+      ],
+      [
+        507.0,
+        4.748,
+        3.424,
+        1.386
+      ],
+      [
+        514.8,
+        4.748,
+        3.424,
+        1.386
+      ],
+      [
+        522.6,
+        4.748,
+        3.424,
+        1.386
+      ],
+      [
+        530.4,
+        4.749,
+        3.424,
+        1.387
+      ],
+      [
+        538.2,
+        4.749,
+        3.424,
+        1.387
+      ],
+      [
+        546.0,
+        4.749,
+        3.425,
+        1.387
+      ],
+      [
+        553.8,
+        4.749,
+        3.425,
+        1.387
+      ],
+      [
+        561.6,
+        4.749,
+        3.425,
+        1.388
+      ],
+      [
+        569.4,
+        4.749,
+        3.425,
+        1.388
+      ],
+      [
+        577.2,
+        4.749,
+        3.425,
+        1.388
+      ],
+      [
+        585.0,
+        4.749,
+        3.425,
+        1.388
+      ],
+      [
+        592.8,
+        4.749,
+        3.425,
+        1.389
+      ],
+      [
+        600.0,
+        4.749,
+        3.425,
+        1.389
+      ]
+    ],
+    "harness_events": [
+      "[mission] TIMEOUT at t=600.00s"
+    ],
+    "controller_output": [
+      "DBG plan_summary t=0.00 status=accepted attempts=0.50:accepted adopted_clearance=0.5 path_points=6 next_retry=None details=[{\"c\":0.5,\"accepted\":true,\"reason\":null,\"segment\":null,\"min_gap\":0.2513592111461964,\"margin\":0.25,\"segment_points\":nu",
+      "DBG choose t=0.00 pick=fast why=fast_progress f=- s=- obj_min=inf rob=inf map=0.72",
+      "DBG choose t=0.50 pick=follow why=follow_safe f=- s=- obj_min=1.21 rob=0.40 map=0.81",
+      "DBG choose t=1.00 pick=stop why=stop_safe f=1.2 s=- obj_min=0.96 rob=0.27 map=0.88",
+      "DBG choose t=1.50 pick=fast why=fast_progress f=- s=- obj_min=0.86 rob=0.22 map=0.94",
+      "DBG choose t=2.00 pick=fast why=fast_progress f=- s=- obj_min=0.97 rob=0.65 map=1.18",
+      "DBG choose t=2.50 pick=fast why=fast_progress f=- s=- obj_min=1.01 rob=0.80 map=1.54",
+      "DBG choose t=3.00 pick=fast why=fast_progress f=- s=- obj_min=1.24 rob=1.03 map=1.36",
+      "DBG choose t=3.50 pick=fast why=fast_progress f=- s=- obj_min=1.33 rob=1.15 map=1.01",
+      "DBG choose t=4.00 pick=fast why=fast_progress f=0.8 s=0.7 obj_min=1.25 rob=0.34 map=0.66",
+      "DBG choose t=4.50 pick=fast why=map_clearance_object_gap f=0.7 s=0.6 obj_min=1.31 rob=0.17 map=0.49",
+      "DBG choose t=5.00 pick=fast why=fast_progress f=- s=2.0 obj_min=1.51 rob=1.32 map=0.48",
+      "DBG choose t=5.50 pick=fast why=fast_progress f=- s=1.8 obj_min=1.68 rob=1.48 map=0.48",
+      "DBG choose t=6.00 pick=fast why=fast_progress f=- s=2.6 obj_min=1.91 rob=1.71 map=0.48",
+      "DBG choose t=6.50 pick=fast why=fast_progress f=- s=- obj_min=2.18 rob=1.97 map=0.59",
+      "DBG choose t=7.00 pick=fast why=fast_progress f=- s=- obj_min=2.48 rob=2.27 map=0.93",
+      "DBG choose t=7.50 pick=fast why=fast_progress f=- s=- obj_min=2.78 rob=2.57 map=1.29",
+      "DBG choose t=8.00 pick=fast why=fast_progress f=- s=- obj_min=3.12 rob=2.91 map=1.65",
+      "DBG choose t=8.50 pick=fast why=fast_progress f=- s=- obj_min=3.40 rob=3.19 map=1.75",
+      "DBG choose t=9.00 pick=fast why=fast_progress f=- s=- obj_min=3.39 rob=2.40 map=1.36",
+      "DBG choose t=9.50 pick=fast why=fast_progress f=- s=- obj_min=3.86 rob=3.15 map=1.01",
+      "DBG choose t=10.00 pick=fast why=fast_progress f=- s=- obj_min=3.45 rob=2.54 map=0.66",
+      "DBG choose t=10.50 pick=fast why=fast_progress f=- s=- obj_min=3.20 rob=2.24 map=0.31",
+      "DBG choose t=11.00 pick=fast why=fast_progress f=- s=- obj_min=3.25 rob=2.30 map=0.25",
+      "DBG choose t=11.50 pick=fast why=fast_progress f=- s=- obj_min=3.10 rob=2.07 map=0.25",
+      "DBG choose t=12.00 pick=fast why=fast_progress f=- s=- obj_min=3.61 rob=2.77 map=0.25",
+      "DBG choose t=12.50 pick=fast why=fast_progress f=- s=- obj_min=3.60 rob=2.53 map=0.27",
+      "DBG choose t=13.00 pick=fast why=fast_progress f=- s=- obj_min=3.70 rob=3.55 map=0.60",
+      "DBG choose t=14.00 pick=fast why=fast_progress f=- s=- obj_min=3.21 rob=2.30 map=0.84",
+      "DBG choose t=14.50 pick=fast why=fast_progress f=- s=- obj_min=3.15 rob=2.13 map=0.50",
+      "DBG choose t=15.00 pick=fast why=fast_progress f=- s=2.8 obj_min=3.13 rob=2.02 map=0.26",
+      "DBG choose t=15.50 pick=fast why=fast_progress f=- s=- obj_min=3.87 rob=3.70 map=0.25",
+      "DBG choose t=16.00 pick=fast why=fast_progress f=- s=- obj_min=4.50 rob=4.28 map=0.25",
+      "DBG choose t=16.50 pick=fast why=fast_progress f=- s=- obj_min=5.21 rob=4.98 map=0.25",
+      "DBG choose t=17.00 pick=fast why=fast_progress f=- s=- obj_min=5.86 rob=5.63 map=0.41",
+      "DBG choose t=17.50 pick=fast why=fast_progress f=- s=- obj_min=6.56 rob=6.34 map=0.55",
+      "DBG choose t=18.00 pick=fast why=fast_progress f=- s=- obj_min=7.25 rob=7.04 map=0.43",
+      "DBG choose t=18.50 pick=fast why=fast_progress f=- s=- obj_min=7.88 rob=7.50 map=0.43",
+      "DBG choose t=19.00 pick=fast why=fast_progress f=- s=- obj_min=8.51 rob=7.91 map=0.43",
+      "DBG choose t=19.50 pick=fast why=fast_progress f=- s=- obj_min=9.15 rob=8.33 map=0.43",
+      "DBG choose t=580.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.41 rob=6.78 map=0.20",
+      "DBG choose t=580.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.25 rob=6.30 map=0.20",
+      "DBG choose t=581.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.18 rob=6.19 map=0.20",
+      "DBG choose t=581.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.28 rob=6.29 map=0.20",
+      "DBG choose t=582.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.13 rob=6.17 map=0.20",
+      "DBG choose t=582.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.01 rob=6.01 map=0.20",
+      "DBG choose t=583.00 pick=stop why=stop_safe f=0.1 s=- obj_min=6.69 rob=5.94 map=0.20",
+      "DBG choose t=583.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.07 rob=6.44 map=0.20",
+      "DBG choose t=584.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.11 rob=6.42 map=0.20",
+      "DBG choose t=584.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.11 rob=6.24 map=0.20",
+      "DBG choose t=585.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.11 rob=6.06 map=0.20",
+      "DBG choose t=585.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.11 rob=5.96 map=0.20",
+      "DBG choose t=586.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.11 rob=5.96 map=0.20",
+      "DBG choose t=586.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.21 rob=7.06 map=0.20",
+      "DBG choose t=587.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.21 rob=6.77 map=0.20",
+      "DBG choose t=587.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.22 rob=6.86 map=0.20",
+      "DBG choose t=588.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.30 rob=6.63 map=0.20",
+      "DBG choose t=588.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.34 rob=6.61 map=0.20",
+      "DBG choose t=589.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.38 rob=6.59 map=0.20",
+      "DBG choose t=589.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.49 rob=6.81 map=0.20",
+      "DBG choose t=590.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.59 rob=6.89 map=0.20",
+      "DBG choose t=590.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.63 rob=6.91 map=0.20",
+      "DBG choose t=591.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.78 rob=7.32 map=0.20",
+      "DBG choose t=591.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.85 rob=7.36 map=0.20",
+      "DBG choose t=592.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.79 rob=7.64 map=0.20",
+      "DBG choose t=592.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.63 rob=6.98 map=0.20",
+      "DBG choose t=593.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.44 rob=6.80 map=0.20",
+      "DBG choose t=593.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.26 rob=6.38 map=0.20",
+      "DBG choose t=594.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.18 rob=6.22 map=0.20",
+      "DBG choose t=594.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.16 rob=6.23 map=0.20",
+      "DBG choose t=595.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.14 rob=6.19 map=0.20",
+      "DBG choose t=595.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.08 rob=6.02 map=0.20",
+      "DBG choose t=596.00 pick=stop why=stop_safe f=0.1 s=- obj_min=6.70 rob=5.95 map=0.20",
+      "DBG choose t=596.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.08 rob=6.49 map=0.20",
+      "DBG choose t=597.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.10 rob=6.42 map=0.20",
+      "DBG choose t=597.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.10 rob=6.25 map=0.20",
+      "DBG choose t=598.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.10 rob=6.07 map=0.20",
+      "DBG choose t=598.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.10 rob=5.95 map=0.20",
+      "DBG choose t=599.00 pick=stop why=stop_safe f=0.1 s=- obj_min=7.10 rob=5.95 map=0.20",
+      "DBG choose t=599.50 pick=stop why=stop_safe f=0.1 s=- obj_min=7.18 rob=7.03 map=0.20"
+    ],
+    "controller_output_omitted_lines": 1147,
+    "wall_s": 701.3
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB525_a1_t2_test01",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 13.4722,
+    "collisions": 0,
+    "partners": [],
+    "first_collision_t": null,
+    "time_to_goal_s": null,
+    "sim_time_s": 601.0,
+    "runtime_error": null,
+    "wall_s": 701.3,
+    "dbg_lines": 1227,
+    "test": 1
+  }
+}

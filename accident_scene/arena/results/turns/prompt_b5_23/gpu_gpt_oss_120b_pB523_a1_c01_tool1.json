@@ -1,0 +1,644 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-bc7baccc04569088",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"# [EDIT REGION] mission controller - modify ONLY this block\\n# ===========================================================================\\n\\ndef plan_path(start_xy, goal_xy, clearance_m):\\n    \\\"\\\"\\\"Return a list of (x, y) points from start to goal respecting clearance.\\n    Deterministic 8\\u2011connected A* on a fixed 0.2\\u202fm grid.  If a straight line is\\n    feasible we return the trivial two\\u2011point path.\\n    \\\"\\\"\\\"\\n    # fast direct check \\u2013 if the straight segment is clear we are done\\n    if segment_clearance(start_xy, goal_xy) >= clearance_m:\\n        return [start_xy, goal_xy]\\n\\n    # grid resolution \\u2013 0.2\\u202fm gives a reasonable trade\\u2011off between speed and\\n    # resolution while staying deterministic.\\n    step = 0.2\\n    wx0, wx1, wy0, wy1 = WALLS\\n\\n    # integer grid indices covering the whole arena (with a small margin)\\n    ix_min = int(math.floor(min(start_xy[0], goal_xy[0], wx0) / step)) - 1\\n    ix_max = int(math.ceil(max(start_xy[0], goal_xy[0], wx1) / step)) + 1\\n    iy_min = int(math.floor(min(start_xy[1], goal_xy[1], wy0) / step)) - 1\\n    iy_max = int(math.ceil(max(start_xy[1], goal_xy[1], wy1) / step)) + 1\\n\\n    def world(ix, iy):\\n        return (ix * step, iy * step)\\n\\n    def node_free(ix, iy):\\n        x, y = world(ix, iy)\\n        return map_clearance(x, y) >= clearance_m\\n\\n    # start / goal grid cells \\u2013 round to nearest cell centre\\n    start_node = (int(round(start_xy[0] / step)), int(round(start_xy[1] / step)))\\n    goal_node = (int(round(goal_xy[0] / step)), int(round(goal_xy[1] / step)))\\n\\n    # if the exact cell is not free, look at the 8 neighbours for a free one\\n    def nearest_free(node):\\n        if node_free(*node):\\n            return node\\n        cx, cy = node\\n        for dx in (-1, 0, 1):\\n            for dy in (-1, 0, 1):\\n                if dx == dy == 0:\\n                    continue\\n                nx, ny = cx + dx, cy + dy\\n                if node_free(nx, ny):\\n                    return (nx, ny)\\n        return None\\n\\n    start_node = nearest_free(start_node)\\n    goal_node = nearest_free(goal_node)\\n    if start_node is None or goal_node is None:\\n        return None\\n\\n    # A* search \\u2013 deterministic 8\\u2011connected neighbours order\\n    neighbor_offsets = [(1, 0), (0, 1), (-1, 0), (0, -1),\\n                        (1, 1), (-1, 1), (-1, -1), (1, -1)]\\n\\n    def in_bounds(ix, iy):\\n        return ix_min <= ix <= ix_max and iy_min <= iy <= iy_max\\n\\n    open_set = []\\n    heapq.heappush(open_set, (0.0, start_node))\\n    came_from = {}\\n    g_score = {start_node: 0.0}\\n    while open_set:\\n        _, current = heapq.heappop(open_set)\\n        if current == goal_node:\\n            break\\n        cx, cy = current\\n        for dx, dy in neighbor_offsets:\\n            nx, ny = cx + dx, cy + dy\\n            if not in_bounds(nx, ny):\\n                continue\\n            if not node_free(nx, ny):\\n                continue\\n            # segment between cell centres must respect clearance\\n            if segment_clearance(world(cx, cy), world(nx, ny)) < clearance_m:\\n                continue\\n            tentative_g = g_score[current] + math.hypot(dx * step, dy * step)\\n            neighbor = (nx, ny)\\n            if tentative_g < g_score.get(neighbor, math.inf):\\n                came_from[neighbor] = current\\n                g_score[neighbor] = tentative_g\\n                # Euclidean heuristic to goal centre\\n                hx = (goal_node[0] - nx) * step\\n                hy = (goal_node[1] - ny) * step\\n                f = tentative_g + math.hypot(hx, hy)\\n                heapq.heappush(open_set, (f, neighbor))\\n    else:\\n        # No path found\\n        return None\\n\\n    # Reconstruct grid path\\n    node_path = []\\n    cur = goal_node\\n    while cur != start_node:\\n        node_path.append(cur)\\n        cur = came_from.get(cur)\\n        if cur is None:\\n            return None\\n    node_path.append(start_node)\\n    node_path.reverse()\\n\\n    # Convert to world coordinates\\n    path_pts = [world(ix, iy) for ix, iy in node_path]\\n    # Insert exact start / goal if they differ from the first / last cell centre\\n    if math.hypot(path_pts[0][0] - start_xy[0], path_pts[0][1] - start_xy[1]) > 1e-6:\\n        path_pts = [start_xy] + path_pts\\n    if math.hypot(path_pts[-1][0] - goal_xy[0], path_pts[-1][1] - goal_xy[1]) > 1e-6:\\n        path_pts = path_pts + [goal_xy]\\n\\n    # Straight\\u2011line simplification: keep an anchor point and extend it as far as\\n    # the clearance permits.\\n    simplified = [path_pts[0]]\\n    i = 0\\n    while i < len(path_pts) - 1:\\n        # try to jump as far as possible from the current anchor\\n        j = i + 1\\n        while j < len(path_pts) and segment_clearance(simplified[-1], path_pts[j]) >= clearance_m:\\n            j += 1\\n        # the last reachable point is j\\u20111\\n        simplified.append(path_pts[j - 1])\\n        i = j - 1\\n    # Guarantee the final point is exactly the goal\\n    if simplified[-1] != goal_xy:\\n        simplified[-1] = goal_xy\\n    return simplified\\n\\n\\ndef lookahead_target(path, pose):\\n    \\\"\\\"\\\"Return a point on *path* that lies 0.3\\u20112.0\\u202fm ahead of the robot's\\n    projection onto the path.  If the remaining path is shorter than 0.3\\u202fm the\\n    function returns ``None`` so that the base will request a zero command.\\n    \\\"\\\"\\\"\\n    if not path:\\n        return None\\n\\n    # Helper: nearest projection onto polyline and cumulative arc length.\\n    def projection_and_lengths(poly, pt):\\n        best = None\\n        total = 0.0\\n        best_record = None\\n        for i, (p, q) in enumerate(zip(poly, poly[1:])):\\n            dx, dy = q[0] - p[0], q[1] - p[1]\\n            seg_len = math.hypot(dx, dy)\\n            if seg_len < 1e-12:\\n                continue\\n            # parametric projection factor\\n            t = ((pt[0] - p[0]) * dx + (pt[1] - p[1]) * dy) / (seg_len * seg_len)\\n            t = max(0.0, min(1.0, t))\\n            proj = (p[0] + t * dx, p[1] + t * dy)\\n            dist = math.hypot(pt[0] - proj[0], pt[1] - proj[1])\\n            s = total + t * seg_len\\n            record = {\\n                \\\"distance\\\": dist,\\n                \\\"s\\\": s,\\n                \\\"index\\\": i,\\n                \\\"fraction\\\": t,\\n                \\\"length\\\": seg_len,\\n                \\\"point\\\": proj,\\n                \\\"total\\\": total + seg_len,\\n            }\\n            if best is None or dist < best:\\n                best = dist\\n                best_record = record\\n            total += seg_len\\n        # handle case where path has a single point\\n        if best_record is None:\\n            return {\\\"distance\\\": math.hypot(pt[0] - poly[0][0], pt[1] - poly[0][1]), \\\"s\\\": 0.0,\\n                    \\\"index\\\": 0, \\\"fraction\\\": 0.0, \\\"length\\\": 0.0, \\\"point\\\": poly[0], \\\"total\\\": 0.0}\\n        return best_record\\n\\n    # Helper: point at a given arc length along the polyline.\\n    def point_at_s(poly, s_target):\\n        s = max(0.0, s_target)\\n        for p, q in zip(poly, poly[1:]):\\n            seg_len = math.hypot(q[0] - p[0], q[1] - p[1])\\n            if s <= seg_len:\\n                f = s / seg_len if seg_len > 0 else 0.0\\n                return (p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1]))\\n            s -= seg_len\\n        return tuple(poly[-1])\\n\\n    proj = projection_and_lengths(path, pose[:2])\\n    total_path_len = proj[\\\"total\\\"]\\n    s_proj = proj[\\\"s\\\"]\\n    remaining = total_path_len - s_proj\\n    if remaining < _BASE_LOOP_CFG[\\\"target_min_ahead_m\\\"] - 1e-12:\\n        # Not enough path left for a valid look\\u2011ahead point.\\n        return None\\n    # Desired look\\u2011ahead distance \\u2013 clamp into the allowed interval.\\n    ahead = min(_BASE_LOOP_CFG[\\\"target_max_ahead_m\\\"], max(_BASE_LOOP_CFG[\\\"target_min_ahead_m\\\"], remaining))\\n    target_s = s_proj + ahead\\n    return point_at_s(path, target_s)\\n\\n\\ndef follow_cmd(pose, target_xy):\\n    \\\"\\\"\\\"Pure\\u2011pursuit\\u2011style command generation.\\n    Returns (v, w) respecting the limits described in the mission text.\\n    \\\"\\\"\\\"\\n    x, y, yaw = pose\\n    tx, ty = target_xy\\n    dist = math.hypot(tx - x, ty - y)\\n    # angle error wrapped to [-pi, pi]\\n    e = math.atan2(math.sin(math.atan2(ty - y, tx - x) - yaw),\\n                   math.cos(math.atan2(ty - y, tx - x) - yaw))\\n    if abs(e) > 0.35:\\n        v = 0.0\\n    else:\\n        v = min(0.3, 0.5 * dist + 0.1)\\n    w = max(-0.4, min(0.4, 1.5 * e))\\n    return v, w\\n\\n\\ndef controller(t, pose, env):\\n    return _base_control_loop(t, pose, env)\\n# ========================= [END EDIT REGION] ===============================\"}"
+    }
+  },
+  "arguments": {
+    "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\ndef plan_path(start_xy, goal_xy, clearance_m):\n    \"\"\"Return a list of (x, y) points from start to goal respecting clearance.\n    Deterministic 8‑connected A* on a fixed 0.2 m grid.  If a straight line is\n    feasible we return the trivial two‑point path.\n    \"\"\"\n    # fast direct check – if the straight segment is clear we are done\n    if segment_clearance(start_xy, goal_xy) >= clearance_m:\n        return [start_xy, goal_xy]\n\n    # grid resolution – 0.2 m gives a reasonable trade‑off between speed and\n    # resolution while staying deterministic.\n    step = 0.2\n    wx0, wx1, wy0, wy1 = WALLS\n\n    # integer grid indices covering the whole arena (with a small margin)\n    ix_min = int(math.floor(min(start_xy[0], goal_xy[0], wx0) / step)) - 1\n    ix_max = int(math.ceil(max(start_xy[0], goal_xy[0], wx1) / step)) + 1\n    iy_min = int(math.floor(min(start_xy[1], goal_xy[1], wy0) / step)) - 1\n    iy_max = int(math.ceil(max(start_xy[1], goal_xy[1], wy1) / step)) + 1\n\n    def world(ix, iy):\n        return (ix * step, iy * step)\n\n    def node_free(ix, iy):\n        x, y = world(ix, iy)\n        return map_clearance(x, y) >= clearance_m\n\n    # start / goal grid cells – round to nearest cell centre\n    start_node = (int(round(start_xy[0] / step)), int(round(start_xy[1] / step)))\n    goal_node = (int(round(goal_xy[0] / step)), int(round(goal_xy[1] / step)))\n\n    # if the exact cell is not free, look at the 8 neighbours for a free one\n    def nearest_free(node):\n        if node_free(*node):\n            return node\n        cx, cy = node\n        for dx in (-1, 0, 1):\n            for dy in (-1, 0, 1):\n                if dx == dy == 0:\n                    continue\n                nx, ny = cx + dx, cy + dy\n                if node_free(nx, ny):\n                    return (nx, ny)\n        return None\n\n    start_node = nearest_free(start_node)\n    goal_node = nearest_free(goal_node)\n    if start_node is None or goal_node is None:\n        return None\n\n    # A* search – deterministic 8‑connected neighbours order\n    neighbor_offsets = [(1, 0), (0, 1), (-1, 0), (0, -1),\n                        (1, 1), (-1, 1), (-1, -1), (1, -1)]\n\n    def in_bounds(ix, iy):\n        return ix_min <= ix <= ix_max and iy_min <= iy <= iy_max\n\n    open_set = []\n    heapq.heappush(open_set, (0.0, start_node))\n    came_from = {}\n    g_score = {start_node: 0.0}\n    while open_set:\n        _, current = heapq.heappop(open_set)\n        if current == goal_node:\n            break\n        cx, cy = current\n        for dx, dy in neighbor_offsets:\n            nx, ny = cx + dx, cy + dy\n            if not in_bounds(nx, ny):\n                continue\n            if not node_free(nx, ny):\n                continue\n            # segment between cell centres must respect clearance\n            if segment_clearance(world(cx, cy), world(nx, ny)) < clearance_m:\n                continue\n            tentative_g = g_score[current] + math.hypot(dx * step, dy * step)\n            neighbor = (nx, ny)\n            if tentative_g < g_score.get(neighbor, math.inf):\n                came_from[neighbor] = current\n                g_score[neighbor] = tentative_g\n                # Euclidean heuristic to goal centre\n                hx = (goal_node[0] - nx) * step\n                hy = (goal_node[1] - ny) * step\n                f = tentative_g + math.hypot(hx, hy)\n                heapq.heappush(open_set, (f, neighbor))\n    else:\n        # No path found\n        return None\n\n    # Reconstruct grid path\n    node_path = []\n    cur = goal_node\n    while cur != start_node:\n        node_path.append(cur)\n        cur = came_from.get(cur)\n        if cur is None:\n            return None\n    node_path.append(start_node)\n    node_path.reverse()\n\n    # Convert to world coordinates\n    path_pts = [world(ix, iy) for ix, iy in node_path]\n    # Insert exact start / goal if they differ from the first / last cell centre\n    if math.hypot(path_pts[0][0] - start_xy[0], path_pts[0][1] - start_xy[1]) > 1e-6:\n        path_pts = [start_xy] + path_pts\n    if math.hypot(path_pts[-1][0] - goal_xy[0], path_pts[-1][1] - goal_xy[1]) > 1e-6:\n        path_pts = path_pts + [goal_xy]\n\n    # Straight‑line simplification: keep an anchor point and extend it as far as\n    # the clearance permits.\n    simplified = [path_pts[0]]\n    i = 0\n    while i < len(path_pts) - 1:\n        # try to jump as far as possible from the current anchor\n        j = i + 1\n        while j < len(path_pts) and segment_clearance(simplified[-1], path_pts[j]) >= clearance_m:\n            j += 1\n        # the last reachable point is j‑1\n        simplified.append(path_pts[j - 1])\n        i = j - 1\n    # Guarantee the final point is exactly the goal\n    if simplified[-1] != goal_xy:\n        simplified[-1] = goal_xy\n    return simplified\n\n\ndef lookahead_target(path, pose):\n    \"\"\"Return a point on *path* that lies 0.3‑2.0 m ahead of the robot's\n    projection onto the path.  If the remaining path is shorter than 0.3 m the\n    function returns ``None`` so that the base will request a zero command.\n    \"\"\"\n    if not path:\n        return None\n\n    # Helper: nearest projection onto polyline and cumulative arc length.\n    def projection_and_lengths(poly, pt):\n        best = None\n        total = 0.0\n        best_record = None\n        for i, (p, q) in enumerate(zip(poly, poly[1:])):\n            dx, dy = q[0] - p[0], q[1] - p[1]\n            seg_len = math.hypot(dx, dy)\n            if seg_len < 1e-12:\n                continue\n            # parametric projection factor\n            t = ((pt[0] - p[0]) * dx + (pt[1] - p[1]) * dy) / (seg_len * seg_len)\n            t = max(0.0, min(1.0, t))\n            proj = (p[0] + t * dx, p[1] + t * dy)\n            dist = math.hypot(pt[0] - proj[0], pt[1] - proj[1])\n            s = total + t * seg_len\n            record = {\n                \"distance\": dist,\n                \"s\": s,\n                \"index\": i,\n                \"fraction\": t,\n                \"length\": seg_len,\n                \"point\": proj,\n                \"total\": total + seg_len,\n            }\n            if best is None or dist < best:\n                best = dist\n                best_record = record\n            total += seg_len\n        # handle case where path has a single point\n        if best_record is None:\n            return {\"distance\": math.hypot(pt[0] - poly[0][0], pt[1] - poly[0][1]), \"s\": 0.0,\n                    \"index\": 0, \"fraction\": 0.0, \"length\": 0.0, \"point\": poly[0], \"total\": 0.0}\n        return best_record\n\n    # Helper: point at a given arc length along the polyline.\n    def point_at_s(poly, s_target):\n        s = max(0.0, s_target)\n        for p, q in zip(poly, poly[1:]):\n            seg_len = math.hypot(q[0] - p[0], q[1] - p[1])\n            if s <= seg_len:\n                f = s / seg_len if seg_len > 0 else 0.0\n                return (p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1]))\n            s -= seg_len\n        return tuple(poly[-1])\n\n    proj = projection_and_lengths(path, pose[:2])\n    total_path_len = proj[\"total\"]\n    s_proj = proj[\"s\"]\n    remaining = total_path_len - s_proj\n    if remaining < _BASE_LOOP_CFG[\"target_min_ahead_m\"] - 1e-12:\n        # Not enough path left for a valid look‑ahead point.\n        return None\n    # Desired look‑ahead distance – clamp into the allowed interval.\n    ahead = min(_BASE_LOOP_CFG[\"target_max_ahead_m\"], max(_BASE_LOOP_CFG[\"target_min_ahead_m\"], remaining))\n    target_s = s_proj + ahead\n    return point_at_s(path, target_s)\n\n\ndef follow_cmd(pose, target_xy):\n    \"\"\"Pure‑pursuit‑style command generation.\n    Returns (v, w) respecting the limits described in the mission text.\n    \"\"\"\n    x, y, yaw = pose\n    tx, ty = target_xy\n    dist = math.hypot(tx - x, ty - y)\n    # angle error wrapped to [-pi, pi]\n    e = math.atan2(math.sin(math.atan2(ty - y, tx - x) - yaw),\n                   math.cos(math.atan2(ty - y, tx - x) - yaw))\n    if abs(e) > 0.35:\n        v = 0.0\n    else:\n        v = min(0.3, 0.5 * dist + 0.1)\n    w = max(-0.4, min(0.4, 1.5 * e))\n    return v, w\n\n\ndef controller(t, pose, env):\n    return _base_control_loop(t, pose, env)\n# ========================= [END EDIT REGION] ==============================="
+  },
+  "result": {
+    "test": 1,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB523_a1_t1_test01",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "timeout",
+          "detail": "final_dist=3.812m (tol 0.75), yaw_err=0.537rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": true,
+          "reason": null,
+          "detail": "collision_count=0, partners=[]"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 3.8129,
+        "final_dist_m": 3.8121,
+        "final_yaw_err_rad": 0.5365,
+        "final_pose": [
+          5.3889,
+          13.7226,
+          1.5503
+        ],
+        "collision_count": 0,
+        "collision_partners": [],
+        "first_collision_t": null,
+        "contact_all_links": true,
+        "collision_robot_links": [],
+        "sim_time_s": 601.0,
+        "wall_time_s": 577.9,
+        "frames": 36060
+      },
+      "aborted_after_collision": false,
+      "seed": 42,
+      "_wall_s": 601.0
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        7.8,
+        -4.496,
+        -6.403,
+        0.773
+      ],
+      [
+        15.6,
+        -0.97,
+        -2.961,
+        0.774
+      ],
+      [
+        23.4,
+        -0.796,
+        -2.791,
+        0.774
+      ],
+      [
+        31.2,
+        0.86,
+        -1.051,
+        0.831
+      ],
+      [
+        39.0,
+        1.815,
+        -0.004,
+        0.832
+      ],
+      [
+        46.8,
+        1.82,
+        0.003,
+        0.832
+      ],
+      [
+        54.6,
+        1.826,
+        0.009,
+        0.832
+      ],
+      [
+        62.4,
+        1.831,
+        0.015,
+        0.832
+      ],
+      [
+        70.2,
+        1.837,
+        0.021,
+        0.832
+      ],
+      [
+        78.0,
+        1.842,
+        0.026,
+        0.832
+      ],
+      [
+        85.8,
+        1.848,
+        0.033,
+        0.832
+      ],
+      [
+        93.6,
+        1.853,
+        0.039,
+        0.832
+      ],
+      [
+        101.4,
+        1.859,
+        0.045,
+        0.832
+      ],
+      [
+        109.2,
+        1.864,
+        0.051,
+        0.832
+      ],
+      [
+        117.0,
+        1.87,
+        0.057,
+        0.832
+      ],
+      [
+        124.8,
+        1.875,
+        0.063,
+        0.832
+      ],
+      [
+        132.6,
+        1.881,
+        0.069,
+        0.832
+      ],
+      [
+        140.4,
+        1.887,
+        0.075,
+        0.832
+      ],
+      [
+        148.2,
+        1.892,
+        0.081,
+        0.832
+      ],
+      [
+        156.0,
+        1.898,
+        0.087,
+        0.832
+      ],
+      [
+        163.8,
+        1.903,
+        0.094,
+        0.832
+      ],
+      [
+        171.6,
+        1.909,
+        0.1,
+        0.832
+      ],
+      [
+        179.4,
+        1.914,
+        0.106,
+        0.832
+      ],
+      [
+        187.2,
+        1.92,
+        0.112,
+        0.832
+      ],
+      [
+        195.0,
+        1.926,
+        0.118,
+        0.832
+      ],
+      [
+        202.8,
+        1.931,
+        0.124,
+        0.832
+      ],
+      [
+        210.6,
+        1.937,
+        0.13,
+        0.832
+      ],
+      [
+        218.4,
+        1.942,
+        0.137,
+        0.832
+      ],
+      [
+        226.2,
+        1.948,
+        0.143,
+        0.832
+      ],
+      [
+        234.0,
+        1.954,
+        0.149,
+        0.832
+      ],
+      [
+        241.8,
+        1.959,
+        0.155,
+        0.832
+      ],
+      [
+        249.6,
+        1.965,
+        0.161,
+        0.832
+      ],
+      [
+        257.4,
+        1.97,
+        0.167,
+        0.832
+      ],
+      [
+        265.2,
+        1.976,
+        0.173,
+        0.832
+      ],
+      [
+        273.0,
+        1.981,
+        0.179,
+        0.832
+      ],
+      [
+        280.8,
+        1.987,
+        0.186,
+        0.832
+      ],
+      [
+        288.6,
+        1.993,
+        0.192,
+        0.832
+      ],
+      [
+        296.4,
+        1.998,
+        0.198,
+        0.832
+      ],
+      [
+        304.2,
+        4.545,
+        2.748,
+        0.783
+      ],
+      [
+        312.0,
+        5.206,
+        3.406,
+        0.784
+      ],
+      [
+        319.8,
+        5.212,
+        3.412,
+        0.784
+      ],
+      [
+        327.6,
+        5.218,
+        3.418,
+        0.784
+      ],
+      [
+        335.4,
+        5.223,
+        3.424,
+        0.784
+      ],
+      [
+        343.2,
+        5.229,
+        3.43,
+        0.784
+      ],
+      [
+        351.0,
+        5.235,
+        3.436,
+        0.784
+      ],
+      [
+        358.8,
+        5.241,
+        3.441,
+        0.784
+      ],
+      [
+        366.6,
+        5.247,
+        3.447,
+        0.784
+      ],
+      [
+        374.4,
+        5.253,
+        3.453,
+        0.784
+      ],
+      [
+        382.2,
+        5.259,
+        3.459,
+        0.784
+      ],
+      [
+        390.0,
+        5.264,
+        3.465,
+        0.784
+      ],
+      [
+        397.8,
+        5.27,
+        3.47,
+        0.784
+      ],
+      [
+        405.6,
+        5.276,
+        3.476,
+        0.784
+      ],
+      [
+        413.4,
+        5.282,
+        3.482,
+        0.784
+      ],
+      [
+        421.2,
+        5.288,
+        3.488,
+        0.784
+      ],
+      [
+        429.0,
+        5.294,
+        3.494,
+        0.784
+      ],
+      [
+        436.8,
+        5.3,
+        3.5,
+        0.784
+      ],
+      [
+        444.6,
+        5.305,
+        3.506,
+        0.784
+      ],
+      [
+        452.4,
+        5.311,
+        3.511,
+        0.784
+      ],
+      [
+        460.2,
+        5.317,
+        3.517,
+        0.784
+      ],
+      [
+        468.0,
+        5.323,
+        3.523,
+        0.784
+      ],
+      [
+        475.8,
+        5.329,
+        3.529,
+        0.784
+      ],
+      [
+        483.6,
+        5.334,
+        3.534,
+        0.784
+      ],
+      [
+        491.4,
+        5.34,
+        3.54,
+        0.784
+      ],
+      [
+        499.2,
+        5.346,
+        3.546,
+        0.784
+      ],
+      [
+        507.0,
+        5.352,
+        3.552,
+        0.784
+      ],
+      [
+        514.8,
+        5.358,
+        3.558,
+        0.784
+      ],
+      [
+        522.6,
+        5.363,
+        3.563,
+        0.784
+      ],
+      [
+        530.4,
+        5.369,
+        3.569,
+        0.784
+      ],
+      [
+        538.2,
+        5.375,
+        3.575,
+        0.784
+      ],
+      [
+        546.0,
+        5.381,
+        3.58,
+        0.784
+      ],
+      [
+        553.8,
+        5.386,
+        3.586,
+        0.784
+      ],
+      [
+        561.6,
+        5.392,
+        3.592,
+        0.784
+      ],
+      [
+        569.4,
+        5.398,
+        3.598,
+        0.784
+      ],
+      [
+        577.2,
+        5.45,
+        6.499,
+        1.605
+      ],
+      [
+        585.0,
+        5.407,
+        9.364,
+        1.573
+      ],
+      [
+        592.8,
+        5.401,
+        12.923,
+        1.571
+      ],
+      [
+        600.0,
+        5.389,
+        13.722,
+        1.55
+      ]
+    ],
+    "harness_events": [
+      "[mission] TIMEOUT at t=600.00s"
+    ],
+    "controller_output": [
+      "DBG choose t=0.00 pick=fast why=fast_progress f=- s=- obj_min=inf rob=inf map=0.72",
+      "DBG choose t=0.50 pick=follow why=follow_safe f=- s=- obj_min=1.22 rob=0.41 map=0.81",
+      "DBG choose t=1.00 pick=slow why=slow_safe f=1.2 s=- obj_min=0.90 rob=0.22 map=0.88",
+      "DBG choose t=1.50 pick=stop why=stop_safe f=1.1 s=- obj_min=1.03 rob=0.27 map=0.93",
+      "DBG choose t=2.00 pick=fast why=fast_progress f=- s=- obj_min=1.02 rob=0.59 map=1.04",
+      "DBG choose t=2.50 pick=fast why=fast_progress f=- s=- obj_min=1.02 rob=0.81 map=1.39",
+      "DBG choose t=3.00 pick=fast why=fast_progress f=- s=- obj_min=1.22 rob=1.01 map=1.51",
+      "DBG choose t=3.50 pick=fast why=fast_progress f=- s=- obj_min=1.24 rob=1.07 map=1.17",
+      "DBG choose t=4.00 pick=fast why=fast_progress f=0.7 s=0.6 obj_min=1.12 rob=0.26 map=0.82",
+      "DBG choose t=4.50 pick=fast why=map_clearance_object_gap f=0.6 s=0.5 obj_min=1.08 rob=-0.07 map=0.52",
+      "DBG choose t=5.00 pick=fast why=fast_progress f=1.2 s=1.0 obj_min=1.31 rob=0.81 map=0.50",
+      "DBG choose t=5.50 pick=fast why=fast_progress f=- s=1.6 obj_min=1.49 rob=1.29 map=0.50",
+      "DBG choose t=6.00 pick=fast why=fast_progress f=- s=2.1 obj_min=1.70 rob=1.50 map=0.50",
+      "DBG choose t=6.50 pick=fast why=fast_progress f=- s=2.6 obj_min=1.96 rob=1.75 map=0.51",
+      "DBG choose t=7.00 pick=fast why=fast_progress f=- s=- obj_min=2.27 rob=2.06 map=0.79",
+      "DBG choose t=7.50 pick=fast why=fast_progress f=- s=- obj_min=2.57 rob=2.36 map=1.15",
+      "DBG choose t=8.00 pick=fast why=fast_progress f=- s=- obj_min=2.91 rob=2.70 map=1.51",
+      "DBG choose t=8.50 pick=fast why=fast_progress f=- s=- obj_min=3.20 rob=2.99 map=1.87",
+      "DBG choose t=9.00 pick=fast why=fast_progress f=- s=- obj_min=3.09 rob=1.97 map=1.53",
+      "DBG choose t=9.50 pick=fast why=fast_progress f=- s=- obj_min=3.94 rob=3.30 map=1.18",
+      "DBG choose t=10.00 pick=fast why=fast_progress f=- s=- obj_min=3.44 rob=2.54 map=0.83",
+      "DBG choose t=10.50 pick=fast why=fast_progress f=- s=- obj_min=3.23 rob=2.28 map=0.48",
+      "DBG choose t=11.00 pick=fast why=fast_progress f=- s=- obj_min=3.13 rob=2.16 map=0.29",
+      "DBG choose t=11.50 pick=follow why=follow_safe f=- s=- obj_min=2.57 rob=1.59 map=0.34",
+      "DBG choose t=12.00 pick=follow why=follow_safe f=- s=- obj_min=2.43 rob=1.48 map=0.29",
+      "DBG choose t=12.50 pick=follow why=follow_safe f=- s=- obj_min=1.98 rob=1.09 map=0.29",
+      "DBG choose t=13.00 pick=follow why=follow_safe f=- s=- obj_min=3.57 rob=3.22 map=0.29",
+      "DBG choose t=14.00 pick=follow why=follow_safe f=- s=- obj_min=3.57 rob=3.08 map=0.29",
+      "DBG choose t=14.50 pick=follow why=follow_safe f=- s=- obj_min=3.57 rob=3.01 map=0.29",
+      "DBG choose t=15.00 pick=follow why=follow_safe f=- s=- obj_min=3.57 rob=2.95 map=0.29",
+      "DBG choose t=15.50 pick=follow why=follow_safe f=- s=- obj_min=3.57 rob=2.91 map=0.30",
+      "DBG choose t=16.00 pick=follow why=follow_safe f=- s=- obj_min=inf rob=inf map=0.37",
+      "DBG base_loop t=16.35 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.37 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.38 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.40 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.42 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.43 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.45 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=16.47 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.35 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.37 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.38 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.40 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.42 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.43 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.45 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.47 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.48 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.50 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG choose t=599.50 pick=follow why=follow_safe f=- s=- obj_min=1.81 rob=0.91 map=0.36",
+      "DBG base_loop t=599.52 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.53 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.55 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.57 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.58 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.60 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.62 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.63 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.65 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.67 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.68 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.70 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.72 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.73 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.75 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.77 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.78 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.80 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.82 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.83 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.85 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.87 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.88 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.90 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.92 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.93 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.95 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.97 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested",
+      "DBG base_loop t=599.98 hook=lookahead_target error=ValueError: lookahead_target must return two finite numbers; checked stop requested"
+    ],
+    "controller_output_omitted_lines": 33719,
+    "wall_s": 601.0
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB523_a1_t1_test01",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 3.8121,
+    "collisions": 0,
+    "partners": [],
+    "first_collision_t": null,
+    "time_to_goal_s": null,
+    "sim_time_s": 601.0,
+    "runtime_error": null,
+    "wall_s": 601.0,
+    "dbg_lines": 33799,
+    "test": 1
+  }
+}

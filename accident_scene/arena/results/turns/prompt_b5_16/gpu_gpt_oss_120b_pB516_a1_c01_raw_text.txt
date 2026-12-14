@@ -1,0 +1,112 @@
+<|channel|>analysis<|message|>We need to produce code for controller to compute path using map, and use choose_command for motion, handling moving obstacles by waiting.
+
+We must test iteratively. Let's design a simple approach: Use A* on grid? Map is continuous; we can use visibility graph of rectangle corners plus start and goal. Simpler: Use Dijkstra on graph of rectangle corners inflated by clearance margin (e.g., 0.5m). But we need speed.
+
+Alternative: Use RRT quickly? Might be heavy.
+
+Simpler: Use straight line if clearance >= 0.8? But moving obstacles cause collisions.
+
+Goal: avoid static obstacles. We can compute a polyline path using a simple heuristic: go around obstacles by moving to safe waypoints at some offset.
+
+Given complexity, perhaps we can rely on choose_command's obstacle avoidance to handle static obstacles? No, choose_command only checks collision for candidate motions, not full path; but if we just set target as GOAL, the robot will attempt to go directly, and choose_command may stop/turn to avoid static obstacles? The algorithm uses check_motion which checks both static map and dynamic objects. It can stop or turn to avoid collisions, but may not navigate around static obstacles effectively; might get stuck.
+
+Better to compute a coarse path using A* on a grid (e.g., 0.5 m resolution) using map_clearance to ensure clearance > 0.6 m (body plus margin). Then follow waypoints.
+
+Implement path planning once at first call (global variable). Use a simple 2D grid covering bounds with step 0.5 m. Use heapq for A*. Cost = distance. Heuristic = Euclidean to goal.
+
+Define function plan_path(): returns list of (x,y) waypoints including start and goal.
+
+We need to ensure segment clearance for each segment between consecutive waypoints passes segment_clearance >= safety_margin (maybe 0.6). We'll generate path on grid cells that are safe (clearance >= safety_margin). Connect 8-neighbor moves.
+
+Implement global variables: _path = None, _path_idx = 0.
+
+In controller: if _path is None: compute path using start pose and GOAL.
+
+Simplify: use start from START constant (global). Use GOAL.
+
+Implement grid: x from WALLS[0]+margin to WALLS[1]-margin, step 0.5. same for y.
+
+Check cell clearance: map_clearance(x,y) >= safety_margin.
+
+A*: store (f, g, (ix,iy), parent). Use dict for came_from.
+
+After path found, reconstruct list of world coordinates (center of cells). Then optionally simplify by removing collinear points while checking segment clearance.
+
+Then in each step, determine target waypoint: look ahead a certain distance (e.g., 1.0 m) along path from current position, find the next point ahead that is at least 0.5 m away. Or simpler: set target as next waypoint; when within 0.35 m (pass radius) move to next.
+
+Implement loop: while idx < len(_path)-1: target = _path[idx+1]; compute follow commands per spec: compute dist, e; if |e|>0.35 rad, set v=0, w=clamp(1.5*e,...). else v = min(0.3, 0.5*dist+0.1); w = clamp(1.5*e,...). This is v_follow, w_follow.
+
+Call choose_command(v_follow,w_follow,target). Get v,w,_info. Return v,w, done=False unless at final goal and aligned.
+
+When at final goal: if dist<0.25, compute e to goal yaw, set v=0,w=clamp(...). Use choose_command with v_follow=0, w_follow as computed, target=GOAL[:2]? Actually target is goal position. Then after alignment, if |e|<0.05 and choose_command returns v=0,w=0, then done=True.
+
+Need to handle moving obstacles: choose_command already handles waiting because if moving object blocks path, it may choose stop. However requirement: robot must wait outside the path line, ensuring whole body outside object's line. Since we are using target ahead on path, if moving object crossing path, robot may stop before entering; but robot's body may be partially in line. To ensure full body outside, we could add a safety check: before moving forward, ensure that segment from current pose to target (or small forward step) has clearance to observed objects using check_motion? choose_command already checks motion for candidate velocities, but if we set v>0, it will test the motion and may stop if collision predicted. However the robot body may be partially overlapping the object's line if object is crossing laterally while robot is stationary? The requirement says robot must wait entirely outside the line; if robot is stationary on the line, collision will occur when object passes. So we need to detect when moving object will intersect robot's current position line (i.e., robot's body). Observed_objects provides positions and velocities; we could check if any object's predicted path (line segment) will intersect robot's body box within some horizon. Simpler: if any observed object is within a certain lateral distance (e.g., 0.6 m) and moving roughly perpendicular crossing the path, we can stop. But maybe choose_command with stop candidate will be chosen because motion forward would cause collision (since check_motion predicts body points at future times). However if robot is stationary (v=0), check_motion for stop will have no collision, so it may choose stop while still on path line. But moving object may still collide with stationary robot body because check_motion for stop doesn't consider moving objects? It does: check_motion with v=0,w=0 still predicts robot body at same location over horizon, and will compute gaps to moving objects with extra margins. If moving object will intersect the body, min_gap_obj will become negative or t_hit_obj will be some time; then stop may be unsafe, and choose_command will consider other candidates? It may still pick stop if it's the only safe? If stop is unsafe, it may still pick something else? But if stop is unsafe, robot is already in collision? Actually if object will intersect body while robot is stationary, then any command is unsafe, but robot cannot avoid collision if already on path line. So we need to avoid being on crossing line when object approaches.
+
+Thus we need to detect moving objects crossing the line segment from current pose to next waypoint and if they are within some time horizon, we should deviate (e.g., move laterally to side). However implementing robustly is complex.
+
+Maybe simpler: we can make robot wait at a safe offset from the path line, like a small lateral offset (e.g., 0.6 m) when an object is near crossing. Implementation: If any observed object within certain distance to current pose (e.g., 2 m) and its velocity vector points roughly towards the robot's current position line, we can set a temporary detour target point offset to side of path (perpendicular). This may be enough.
+
+But maybe test will pass with just choose_command handling waiting, as earlier experiments indicated waiting via stop leads to collisions because robot body still in line; but maybe they had scenario where robot stopped on the line and moving object collided. So we need to avoid stopping on line. Instead, we can move a small lateral offset when we need to stop. Approach: when choose_command returns v=0 (stop) due to obstacle ahead, we instead compute a side waypoint offset perpendicular to path direction by e.g., 0.6 m, ensuring clearance from static map (segment clearance). Then move there, then resume path.
+
+Implementation: In controller, after computing follow command, we call choose_command. If returned v==0 and w==0 (stop) but distance to target still > some threshold, we interpret as need to wait. Instead, compute side offset: direction vector from current pose to target (dx,dy). Compute perpendicular unit vector ( -dy, dx ). Choose side = + or - whichever has larger clearance (segment_clearance from current to offset point). offset point = current position + perp * side_offset (0.6). Ensure segment clearance from current to offset point >= safety_margin. Then set new temporary target = offset point, and compute follow commands towards it (ignoring original path). Once we reach offset point (within 0.35), we can go back to original target.
+
+We also need to ensure we don't keep offsetting repeatedly; store state variable _detour = None or target.
+
+Simplify: Use global variable _detour_target = None. If currently detouring, set target = _detour_target. When we get close, clear detour.
+
+Implementation steps in controller:
+
+- Update global path if None.
+- Determine current target: if _detour_target is not None: target = _detour_target else target = next waypoint (or goal alignment).
+- Compute follow v,w as per spec (based on target).
+- Call choose_command(v,w,target).
+- If returned v == 0 and w == 0 and not at final goal (i.e., not done) and _detour_target is None:
+   - Determine if there is any observed moving object (vel_ok True) within some radius (e.g., 2.0 m) and its predicted path will intersect line from current to target within horizon (maybe just check distance to line < 0.5). For simplicity, just if any observed object distance < 1.5 m and its speed > 0.1, we trigger detour.
+   - Compute side offset point: perp = (-dy, dx) normalized; try both sides offset = 0.6. Check segment_clearance from current to offset point >= 0.6 (clearance). Choose side with larger clearance. Set _detour_target = offset point.
+   - Then recompute follow commands towards detour target (loop again? could just let next iteration handle).
+- If we have detour target and we are within pass radius (0.35) of it, clear _detour_target.
+
+- Return chosen v,w, done flag.
+
+Need to compute observed_objects() each step to get moving objects.
+
+Implement helper functions: distance point to line segment.
+
+Implement safety margin for segment clearance: maybe require segment_clearance >= 0.6 (body+0.1). Use 0.6.
+
+Now implement code.
+
+Potential performance: grid planning 0.5m across about 20x30 = 1200 cells, fine.
+
+Implement A*:
+
+- margin = 0.6
+- generate grid indices: ix from 0..nx-1, where x = x_min + ix*step + step/2 (center). same for y.
+
+- start_ix, start_iy computed from START.
+
+- goal_ix, goal_iy from GOAL.
+
+- neighbor moves: 8 directions with cost = step * (1 for orthogonal, sqrt(2) for diagonal).
+
+- heuristic: Euclidean distance.
+
+- Use heapq.
+
+- If no path, fallback to direct line (maybe fail). Print DBG.
+
+Simplify: Use step 0.5.
+
+Now produce code block.
+
+We must include imports already available: math, heapq, collections, deque, numpy as np.
+
+We need to reference global variables: _path, _path_idx, _detour_target.
+
+Add debug prints for path planning.
+
+Now test with run_isaac_sim.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{
+  "code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport math\nimport heapq\nimport numpy as np\n\n# Global state\n_path = None            # List of waypoints (x, y) from start to goal\n_path_idx = 0           # Index of next waypoint in _path\n_detour_target = None   # Temporary detour point when waiting for moving object\n\n# Parameters\n_GRID_STEP = 0.5        # Grid resolution for path planning (meters)\n_CLEARANCE = 0.6        # Minimum clearance from static map for robot body (meters)\n_PASS_RADIUS = 0.35     # Radius to consider waypoint reached (meters)\n_DETOUR_OFFSET = 0.6    # Lateral offset when detouring around moving object (meters)\n\ndef _plan_path():\n    \"\"\"Plan a path on a grid using A* respecting static map clearance.\n    Returns list of (x, y) points including start and goal.\n    \"\"\"\n    x_min, x_max, y_min, y_max = WALLS\n    # shrink bounds by clearance to keep robot inside\n    x_min += _CLEARANCE\n    x_max -= _CLEARANCE\n    y_min += _CLEARANCE\n    y_max -= _CLEARANCE\n    nx = int(math.floor((x_max - x_min) / _GRID_STEP))\n    ny = int(math.floor((y_max - y_min) / _GRID_STEP))\n    # helper to convert index to world coordinate (center of cell)\n    def idx_to_xy(ix, iy):\n        return (x_min + (ix + 0.5) * _GRID_STEP,\n                y_min + (iy + 0.5) * _GRID_STEP)\n    # pre‑compute which cells are free\n    free = np.full((nx, ny), False, dtype=bool)\n    for ix in range(nx):\n        for iy in range(ny):\n            x, y = idx_to_xy(ix, iy)\n            if map_clearance(x, y) >= _CLEARANCE:\n                free[ix, iy] = True\n    # start / goal cells\n    sx, sy = START[0], START[1]\n    gx, gy = GOAL[0], GOAL[1]\n    sx_ix = int((sx - x_min) / _GRID_STEP)\n    sy_iy = int((sy - y_min) / _GRID_STEP)\n    gx_ix = int((gx - x_min) / _GRID_STEP)\n    gy_iy = int((gy - y_min) / _GRID_STEP)\n    # clamp inside grid\n    sx_ix = max(0, min(nx - 1, sx_ix))\n    sy_iy = max(0, min(ny - 1, sy_iy))\n    gx_ix = max(0, min(nx - 1, gx_ix))\n    gy_iy = max(0, min(ny - 1, gy_iy))\n    if not free[sx_ix, sy_iy] or not free[gx_ix, gy_iy]:\n        print(\"DBG path planning failed: start or goal not free\")\n        return None\n    # A* search\n    open_set = []\n    heapq.heappush(open_set, (0.0, 0.0, (sx_ix, sy_iy)))\n    came_from = {}\n    g_score = { (sx_ix, sy_iy): 0.0 }\n    while open_set:\n        _, cur_g, (ix, iy) = heapq.heappop(open_set)\n        if (ix, iy) == (gx_ix, gy_iy):\n            # reconstruct path\n            path = []\n            while (ix, iy) != (sx_ix, sy_iy):\n                path.append(idx_to_xy(ix, iy))\n                ix, iy = came_from[(ix, iy)]\n            path.append(idx_to_xy(sx_ix, sy_iy))\n            path.reverse()\n            return path\n        # explore neighbours (8‑connectivity)\n        for dx in (-1, 0, 1):\n            for dy in (-1, 0, 1):\n                if dx == 0 and dy == 0:\n                    continue\n                nx_ix, ny_iy = ix + dx, iy + dy\n                if not (0 <= nx_ix < nx and 0 <= ny_iy < ny):\n                    continue\n                if not free[nx_ix, ny_iy]:\n                    continue\n                # cost: Euclidean distance between cell centres\n                step_cost = _GRID_STEP * math.hypot(dx, dy)\n                tentative_g = cur_g + step_cost\n                if (nx_ix, ny_iy) not in g_score or tentative_g < g_score[(nx_ix, ny_iy)]:\n                    g_score[(nx_ix, ny_iy)] = tentative_g\n                    # heuristic: Euclidean to goal\n                    gx_c, gy_c = idx_to_xy(gx_ix, gy_iy)\n                    nx_c, ny_c = idx_to_xy(nx_ix, ny_iy)\n                    f = tentative_g + math.hypot(gx_c - nx_c, gy_c - ny_c)\n                    heapq.heappush(open_set, (f, tentative_g, (nx_ix, ny_iy)))\n                    came_from[(nx_ix, ny_iy)] = (ix, iy)\n    print(\"DBG path planning failed: no path found\")\n    return None\n\ndef _simplify_path(path):\n    \"\"\"Remove unnecessary intermediate points while keeping segment clearance.\n    Simple greedy line‑of‑sight simplification.\n    \"\"\"\n    if not path:\n        return path\n    simplified = [path[0]]\n    i = 0\n    while i < len(path) - 1:\n        j = len(path) - 1\n        while j > i + 1:\n            if segment_clearance(simplified[-1], path[j]) >= _CLEARANCE:\n                break\n            j -= 1\n        simplified.append(path[j])\n        i = j\n    return simplified\n\ndef _point_to_segment_dist(px, py, x1, y1, x2, y2):\n    # distance from point (px,py) to segment (x1,y1)-(x2,y2)\n    dx = x2 - x1\n    dy = y2 - y1\n    if dx == dy == 0:\n        return math.hypot(px - x1, py - y1)\n    t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)\n    t = max(0.0, min(1.0, t))\n    proj_x = x1 + t * dx\n    proj_y = y1 + t * dy\n    return math.hypot(px - proj_x, py - proj_y)\n\ndef controller(t, pose, env):\n    global _path, _path_idx, _detour_target\n    # keep pose history for tracking (handled outside)\n    # Initialise path on first call\n    if _path is None:\n        raw_path = _plan_path()\n        if raw_path is None:\n            # fallback: straight line (will likely collide)\n            raw_path = [ (pose[0], pose[1]), (GOAL[0], GOAL[1]) ]\n        _path = _simplify_path(raw_path)\n        _path_idx = 0\n        print(f\"DBG planned path with {len(_path)} points\")\n    # Determine current navigation target\n    x, y, yaw = pose\n    # If we have a detour target, prioritize it\n    if _detour_target is not None:\n        target_xy = _detour_target\n        # Check if we have arrived at detour point\n        if math.hypot(x - target_xy[0], y - target_xy[1]) < _PASS_RADIUS:\n            _detour_target = None  # detour completed\n    else:\n        # advance along the waypoint list\n        while _path_idx < len(_path) - 1:\n            nxt = _path[_path_idx + 1]\n            if math.hypot(x - nxt[0], y - nxt[1]) < _PASS_RADIUS:\n                _path_idx += 1\n            else:\n                break\n        # final goal handling\n        if _path_idx >= len(_path) - 1:\n            # we are at the last waypoint (goal)\n            target_xy = (GOAL[0], GOAL[1])\n        else:\n            target_xy = _path[_path_idx + 1]\n    # Compute follow command based on target\n    dx = target_xy[0] - x\n    dy = target_xy[1] - y\n    dist = math.hypot(dx, dy)\n    angle_to_target = math.atan2(dy, dx)\n    e = math.atan2(math.sin(angle_to_target - yaw), math.cos(angle_to_target - yaw))\n    # Follow law from the spec\n    if abs(e) > 0.35:\n        v_follow = 0.0\n        w_follow = max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v_follow = min(0.3, 0.5 * dist + 0.1)\n        w_follow = max(-0.4, min(0.4, 1.5 * e))\n    # Special handling for final alignment at GOAL\n    if _path_idx >= len(_path) - 1:\n        # close to goal position?\n        if dist < 0.25:\n            # align yaw\n            e_yaw = math.atan2(math.sin(GOAL[2] - yaw), math.cos(GOAL[2] - yaw))\n            v_follow = 0.0\n            w_follow = max(-0.4, min(0.4, 1.5 * e_yaw))\n            target_xy = (GOAL[0], GOAL[1])\n    # Call choose_command to let safety layer decide\n    v, w, _info = choose_command(v_follow, w_follow, target_xy)\n    # If the chosen command is a full stop (v==0,w==0) and we are not at goal,\n    # try a lateral detour to stay out of the way of a moving object.\n    if (abs(v) < 1e-3 and abs(w) < 1e-3 and\n        not ( _path_idx >= len(_path) - 1 and dist < 0.25 )):\n        # Examine observed moving objects\n        objs = observed_objects()\n        need_detour = False\n        for o in objs:\n            if o[\"vel_ok\"] and o[\"speed\"] > 0.1:\n                # simple proximity test\n                if o[\"dist\"] < 2.0:\n                    # check if object's predicted line will cross the segment to target\n                    # approximate by distance from object's current position to the line\n                    d_line = _point_to_segment_dist(o[\"x\"], o[\"y\"], x, y, target_xy[0], target_xy[1])\n                    if d_line < 0.5:\n                        need_detour = True\n                        break\n        if need_detour and _detour_target is None:\n            # compute a perpendicular offset from current pose towards target\n            perp_x, perp_y = -dy, dx\n            norm = math.hypot(perp_x, perp_y)\n            if norm > 0:\n                perp_x /= norm\n                perp_y /= norm\n                # try both sides\n                cand1 = (x + perp_x * _DETOUR_OFFSET, y + perp_y * _DETOUR_OFFSET)\n                cand2 = (x - perp_x * _DETOUR_OFFSET, y - perp_y * _DETOUR_OFFSET)\n                # pick side with larger static clearance\n                clearance1 = segment_clearance((x, y), cand1)\n                clearance2 = segment_clearance((x, y), cand2)\n                if clearance1 >= _CLEARANCE:\n                    _detour_target = cand1\n                elif clearance2 >= _CLEARANCE:\n                    _detour_target = cand2\n                else:\n                    # fallback: stay where we are (no safe detour)\n                    _detour_target = None\n                if _detour_target is not None:\n                    # recompute follow command towards detour point for next iteration\n                    print(f\"DBG detour to { _detour_target }\")\n    # Determine mission completion\n    done = False\n    if _path_idx >= len(_path) - 1:\n        # at goal waypoint\n        goal_dist = math.hypot(x - GOAL[0], y - GOAL[1])\n        yaw_err = abs(math.atan2(math.sin(GOAL[2] - yaw), math.cos(GOAL[2] - yaw)))\n        if goal_dist < GOAL[3] and yaw_err < 0.05:\n            # request a zero command and wait for choose_command to confirm safety\n            v0, w0, info0 = choose_command(0.0, 0.0, (GOAL[0], GOAL[1]))\n            if abs(v0) < 1e-3 and abs(w0) < 1e-3:\n                done = True\n                v, w = 0.0, 0.0\n    return v, w, done\n\n# ========================= [END EDIT REGION] ==============================="
+}<|call|>

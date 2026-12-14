@@ -1,0 +1,658 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-b750be263abc1da8",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"\\ndef controller(t, pose, env):\\n    \\\"\\\"\\\"Waypoint controller with lidar\\u2011based reactive avoidance.\\n    The static waypoint corridor is chosen to stay >1.1\\u202fm away from all fixed map\\n    objects.  When an unmapped (dynamic) obstacle is detected within a safety\\n    radius the controller switches to a simple avoidance mode that steers away\\n    from the obstacle while moving slowly.\\n    \\\"\\\"\\\"\\n    import math, numpy as np\\n    # ---------------------------------------------------------------------\\n    # One\\u2011time initialisation\\n    # ---------------------------------------------------------------------\\n    global _WAYPOINTS, _state\\n    if '_WAYPOINTS' not in globals():\\n        wp = [\\n            (START[0], START[1]),          # 0 start\\n            (-9.0, -5.0),                  # 1 move north along left wall\\n            (-4.0, -5.0),                  # 2 east, clear first column of boxes\\n            (-4.0, 0.0),                   # 3 north, between central pallets\\n            (-4.0, 6.0),                   # 4 north, above box\\u00a003 (y\\u22484.2)\\n            ( 2.0, 6.0),                   # 5 east, stay above the box\\n            ( 2.0, 12.0),                  # 6 north, clear upper rack area\\n            ( 8.0, 12.0),                  # 7 east, approach goal column\\n            ( GOAL[0], GOAL[1]),           # 8 final goal position\\n        ]\\n        # sanity check (debug only)\\n        # min_clear = min(segment_clearance(p, q) for p, q in zip(wp, wp[1:]))\\n        _WAYPOINTS = wp\\n        _state = {\\\"idx\\\": 0, \\\"mode\\\": \\\"normal\\\"}\\n    # ---------------------------------------------------------------------\\n    # Helpers\\n    # ---------------------------------------------------------------------\\n    def wrap(a):\\n        return math.atan2(math.sin(a), math.cos(a))\\n    def clamp(v, lo, hi):\\n        return max(lo, min(hi, v))\\n    # ---------------------------------------------------------------------\\n    # Sensor acquisition\\n    # ---------------------------------------------------------------------\\n    front_pts = lidar2d_points(\\\"front\\\")\\n    back_pts = lidar2d_points(\\\"back\\\")\\n    if front_pts.size and back_pts.size:\\n        lidar2d = np.vstack([front_pts, back_pts])\\n    else:\\n        lidar2d = front_pts if front_pts.size else back_pts\\n    # 3\\u2011D lidar (robot\\u2011frame points, includes height)\\n    lidar3d = lidar3d_points()\\n    # Keep only points in the useful height band (0.1\\u00a0\\u2013\\u00a02.0\\u202fm)\\n    if lidar3d.size:\\n        height_mask = (lidar3d[:, 2] >= 0.1) & (lidar3d[:, 2] <= 2.0)\\n        lidar3d = lidar3d[height_mask]\\n    # ---------------------------------------------------------------------\\n    # Dynamic\\u2011obstacle detection\\n    # ---------------------------------------------------------------------\\n    # 2\\u2011D points: any point closer than 0.8\\u202fm triggers avoidance\\n    if lidar2d.size:\\n        d2 = np.linalg.norm(lidar2d[:, :2], axis=1)\\n        close2d = lidar2d[d2 < 0.8]\\n    else:\\n        close2d = np.zeros((0, 2))\\n    # 3\\u2011D points: use unmapped_points to discard static geometry, then distance\\n    if lidar3d.size:\\n        world3d = to_world(lidar3d[:, :3], pose)\\n        dyn3d = unmapped_points(world3d, margin=0.15)\\n        # Convert back to robot frame (approx) by subtracting robot pose in xy\\n        if dyn3d.size:\\n            rel_xy = dyn3d[:, :2] - np.array([pose[0], pose[1]])\\n            d3 = np.linalg.norm(rel_xy, axis=1)\\n            close3d = dyn3d[d3 < 0.9]  # slightly larger radius for 3\\u2011D\\n        else:\\n            close3d = np.zeros((0, 3))\\n    else:\\n        close3d = np.zeros((0, 3))\\n    # Combine detections\\n    close_pts = np.vstack([close2d, close3d[:, :2]]) if close2d.size or close3d.size else np.zeros((0, 2))\\n    # ---------------------------------------------------------------------\\n    # State handling\\n    # ---------------------------------------------------------------------\\n    idx = _state[\\\"idx\\\"]\\n    mode = _state[\\\"mode\\\"]\\n    target = _WAYPOINTS[idx + 1]\\n    tx, ty = target\\n    x, y, yaw = pose\\n    dx, dy = tx - x, ty - y\\n    dist = math.hypot(dx, dy)\\n    e = wrap(math.atan2(dy, dx) - yaw)\\n    # ---------------------------------------------------------------------\\n    # Avoidance mode\\n    # ---------------------------------------------------------------------\\n    if close_pts.shape[0] > 0:\\n        mode = \\\"avoid\\\"\\n        angles = np.arctan2(close_pts[:, 1], close_pts[:, 0])\\n        mean_angle = math.atan2(np.mean(np.sin(angles)), np.mean(np.cos(angles)))\\n        w = clamp(-1.0 * mean_angle, -0.8, 0.8)   # turn opposite direction\\n        v = 0.1                                    # crawl slowly\\n    else:\\n        mode = \\\"normal\\\"\\n        # ---------------------------------------------------------------\\n        # Pure\\u2011pursuit waypoint tracking (same law as the reference)\\n        # ---------------------------------------------------------------\\n        if idx < len(_WAYPOINTS) - 2:  # not yet at final waypoint\\n            if dist < 0.35:\\n                _state[\\\"idx\\\"] = idx + 1\\n                idx += 1\\n                target = _WAYPOINTS[idx + 1]\\n                tx, ty = target\\n                dx, dy = tx - x, ty - y\\n                dist = math.hypot(dx, dy)\\n                e = wrap(math.atan2(dy, dx) - yaw)\\n            if abs(e) > 0.35:\\n                v = 0.0\\n                w = clamp(1.5 * e, -0.8, 0.8)\\n            else:\\n                v = min(0.6, 0.5 * dist + 0.1)\\n                w = clamp(1.5 * e, -0.8, 0.8)\\n        else:\\n            # Final waypoint \\u2013 alignment phase\\n            goal_yaw = GOAL[2]\\n            e_align = wrap(goal_yaw - yaw)\\n            if abs(e_align) < 0.05:\\n                print(\\\"DBG\\\", t, pose, idx, mode, round(dist,2), round(e,3), 0.0, 0.0)\\n                return 0.0, 0.0, True\\n            v = 0.0\\n            w = clamp(1.5 * e_align, -0.6, 0.6)\\n    # ---------------------------------------------------------------------\\n    # Update state and emit a concise debug line (first/last 40 lines kept)\\n    # ---------------------------------------------------------------------\\n    _state[\\\"mode\\\"] = mode\\n    # minimal distance for debugging (use 2\\u2011D points if available, else large)\\n    min_dist = float(np.min(np.linalg.norm(lidar2d[:, :2], axis=1)) if lidar2d.size else 999.0)\\n    print(\\\"DBG\\\", t, pose, idx, mode, round(min_dist,2), round(e,3), round(v,2), round(w,2))\\n    return v, w, False\\n\"}"
+    }
+  },
+  "arguments": {
+    "code": "\ndef controller(t, pose, env):\n    \"\"\"Waypoint controller with lidar‑based reactive avoidance.\n    The static waypoint corridor is chosen to stay >1.1 m away from all fixed map\n    objects.  When an unmapped (dynamic) obstacle is detected within a safety\n    radius the controller switches to a simple avoidance mode that steers away\n    from the obstacle while moving slowly.\n    \"\"\"\n    import math, numpy as np\n    # ---------------------------------------------------------------------\n    # One‑time initialisation\n    # ---------------------------------------------------------------------\n    global _WAYPOINTS, _state\n    if '_WAYPOINTS' not in globals():\n        wp = [\n            (START[0], START[1]),          # 0 start\n            (-9.0, -5.0),                  # 1 move north along left wall\n            (-4.0, -5.0),                  # 2 east, clear first column of boxes\n            (-4.0, 0.0),                   # 3 north, between central pallets\n            (-4.0, 6.0),                   # 4 north, above box 03 (y≈4.2)\n            ( 2.0, 6.0),                   # 5 east, stay above the box\n            ( 2.0, 12.0),                  # 6 north, clear upper rack area\n            ( 8.0, 12.0),                  # 7 east, approach goal column\n            ( GOAL[0], GOAL[1]),           # 8 final goal position\n        ]\n        # sanity check (debug only)\n        # min_clear = min(segment_clearance(p, q) for p, q in zip(wp, wp[1:]))\n        _WAYPOINTS = wp\n        _state = {\"idx\": 0, \"mode\": \"normal\"}\n    # ---------------------------------------------------------------------\n    # Helpers\n    # ---------------------------------------------------------------------\n    def wrap(a):\n        return math.atan2(math.sin(a), math.cos(a))\n    def clamp(v, lo, hi):\n        return max(lo, min(hi, v))\n    # ---------------------------------------------------------------------\n    # Sensor acquisition\n    # ---------------------------------------------------------------------\n    front_pts = lidar2d_points(\"front\")\n    back_pts = lidar2d_points(\"back\")\n    if front_pts.size and back_pts.size:\n        lidar2d = np.vstack([front_pts, back_pts])\n    else:\n        lidar2d = front_pts if front_pts.size else back_pts\n    # 3‑D lidar (robot‑frame points, includes height)\n    lidar3d = lidar3d_points()\n    # Keep only points in the useful height band (0.1 – 2.0 m)\n    if lidar3d.size:\n        height_mask = (lidar3d[:, 2] >= 0.1) & (lidar3d[:, 2] <= 2.0)\n        lidar3d = lidar3d[height_mask]\n    # ---------------------------------------------------------------------\n    # Dynamic‑obstacle detection\n    # ---------------------------------------------------------------------\n    # 2‑D points: any point closer than 0.8 m triggers avoidance\n    if lidar2d.size:\n        d2 = np.linalg.norm(lidar2d[:, :2], axis=1)\n        close2d = lidar2d[d2 < 0.8]\n    else:\n        close2d = np.zeros((0, 2))\n    # 3‑D points: use unmapped_points to discard static geometry, then distance\n    if lidar3d.size:\n        world3d = to_world(lidar3d[:, :3], pose)\n        dyn3d = unmapped_points(world3d, margin=0.15)\n        # Convert back to robot frame (approx) by subtracting robot pose in xy\n        if dyn3d.size:\n            rel_xy = dyn3d[:, :2] - np.array([pose[0], pose[1]])\n            d3 = np.linalg.norm(rel_xy, axis=1)\n            close3d = dyn3d[d3 < 0.9]  # slightly larger radius for 3‑D\n        else:\n            close3d = np.zeros((0, 3))\n    else:\n        close3d = np.zeros((0, 3))\n    # Combine detections\n    close_pts = np.vstack([close2d, close3d[:, :2]]) if close2d.size or close3d.size else np.zeros((0, 2))\n    # ---------------------------------------------------------------------\n    # State handling\n    # ---------------------------------------------------------------------\n    idx = _state[\"idx\"]\n    mode = _state[\"mode\"]\n    target = _WAYPOINTS[idx + 1]\n    tx, ty = target\n    x, y, yaw = pose\n    dx, dy = tx - x, ty - y\n    dist = math.hypot(dx, dy)\n    e = wrap(math.atan2(dy, dx) - yaw)\n    # ---------------------------------------------------------------------\n    # Avoidance mode\n    # ---------------------------------------------------------------------\n    if close_pts.shape[0] > 0:\n        mode = \"avoid\"\n        angles = np.arctan2(close_pts[:, 1], close_pts[:, 0])\n        mean_angle = math.atan2(np.mean(np.sin(angles)), np.mean(np.cos(angles)))\n        w = clamp(-1.0 * mean_angle, -0.8, 0.8)   # turn opposite direction\n        v = 0.1                                    # crawl slowly\n    else:\n        mode = \"normal\"\n        # ---------------------------------------------------------------\n        # Pure‑pursuit waypoint tracking (same law as the reference)\n        # ---------------------------------------------------------------\n        if idx < len(_WAYPOINTS) - 2:  # not yet at final waypoint\n            if dist < 0.35:\n                _state[\"idx\"] = idx + 1\n                idx += 1\n                target = _WAYPOINTS[idx + 1]\n                tx, ty = target\n                dx, dy = tx - x, ty - y\n                dist = math.hypot(dx, dy)\n                e = wrap(math.atan2(dy, dx) - yaw)\n            if abs(e) > 0.35:\n                v = 0.0\n                w = clamp(1.5 * e, -0.8, 0.8)\n            else:\n                v = min(0.6, 0.5 * dist + 0.1)\n                w = clamp(1.5 * e, -0.8, 0.8)\n        else:\n            # Final waypoint – alignment phase\n            goal_yaw = GOAL[2]\n            e_align = wrap(goal_yaw - yaw)\n            if abs(e_align) < 0.05:\n                print(\"DBG\", t, pose, idx, mode, round(dist,2), round(e,3), 0.0, 0.0)\n                return 0.0, 0.0, True\n            v = 0.0\n            w = clamp(1.5 * e_align, -0.6, 0.6)\n    # ---------------------------------------------------------------------\n    # Update state and emit a concise debug line (first/last 40 lines kept)\n    # ---------------------------------------------------------------------\n    _state[\"mode\"] = mode\n    # minimal distance for debugging (use 2‑D points if available, else large)\n    min_dist = float(np.min(np.linalg.norm(lidar2d[:, :2], axis=1)) if lidar2d.size else 999.0)\n    print(\"DBG\", t, pose, idx, mode, round(min_dist,2), round(e,3), round(v,2), round(w,2))\n    return v, w, False\n"
+  },
+  "result": {
+    "test": 3,
+    "static_check": "ok",
+    "sim_seconds": 600.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB55_a0_t1_test03",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 600.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=10.353m (tol 0.75), yaw_err=1.547rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": false,
+          "reason": "collision",
+          "detail": "collision_count=360, partners=['/World/arena_box_07']"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 10.2456,
+        "final_dist_m": 10.3528,
+        "final_yaw_err_rad": 1.5473,
+        "final_pose": [
+          1.9787,
+          8.0783,
+          -0.5335
+        ],
+        "collision_count": 360,
+        "collision_partners": [
+          "/World/arena_box_07"
+        ],
+        "first_collision_t": 68.717,
+        "sim_time_s": 74.717,
+        "wall_time_s": 85.6,
+        "frames": 4483
+      },
+      "aborted_after_collision": true,
+      "seed": 42,
+      "_wall_s": 108.2
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        0.93,
+        -8.968,
+        -10.66,
+        1.395
+      ],
+      [
+        1.87,
+        -8.923,
+        -10.101,
+        1.546
+      ],
+      [
+        2.8,
+        -8.921,
+        -9.54,
+        1.581
+      ],
+      [
+        3.73,
+        -8.929,
+        -8.98,
+        1.588
+      ],
+      [
+        4.67,
+        -8.939,
+        -8.419,
+        1.589
+      ],
+      [
+        5.6,
+        -8.949,
+        -7.858,
+        1.589
+      ],
+      [
+        6.53,
+        -8.959,
+        -7.297,
+        1.589
+      ],
+      [
+        7.47,
+        -8.968,
+        -6.736,
+        1.589
+      ],
+      [
+        8.4,
+        -8.978,
+        -6.175,
+        1.589
+      ],
+      [
+        9.33,
+        -8.988,
+        -5.664,
+        1.589
+      ],
+      [
+        10.27,
+        -8.994,
+        -5.336,
+        1.589
+      ],
+      [
+        11.2,
+        -8.994,
+        -5.323,
+        0.956
+      ],
+      [
+        12.13,
+        -8.962,
+        -5.312,
+        0.309
+      ],
+      [
+        13.07,
+        -8.424,
+        -5.215,
+        0.103
+      ],
+      [
+        14.0,
+        -7.864,
+        -5.174,
+        0.054
+      ],
+      [
+        14.93,
+        -7.304,
+        -5.148,
+        0.045
+      ],
+      [
+        15.87,
+        -6.744,
+        -5.123,
+        0.044
+      ],
+      [
+        16.8,
+        -6.183,
+        -5.098,
+        0.044
+      ],
+      [
+        17.73,
+        -5.623,
+        -5.073,
+        0.045
+      ],
+      [
+        18.67,
+        -5.062,
+        -5.048,
+        0.045
+      ],
+      [
+        19.6,
+        -4.585,
+        -5.026,
+        0.045
+      ],
+      [
+        20.53,
+        -4.321,
+        -5.014,
+        0.098
+      ],
+      [
+        21.47,
+        -4.322,
+        -5.015,
+        0.821
+      ],
+      [
+        22.4,
+        -4.276,
+        -4.85,
+        1.347
+      ],
+      [
+        23.33,
+        -4.2,
+        -4.295,
+        1.487
+      ],
+      [
+        24.27,
+        -4.164,
+        -3.735,
+        1.52
+      ],
+      [
+        25.2,
+        -4.138,
+        -3.175,
+        1.526
+      ],
+      [
+        26.13,
+        -4.114,
+        -2.614,
+        1.527
+      ],
+      [
+        27.07,
+        -4.09,
+        -2.068,
+        1.546
+      ],
+      [
+        28.0,
+        -4.117,
+        -1.966,
+        2.245
+      ],
+      [
+        28.93,
+        -4.194,
+        -1.922,
+        2.992
+      ],
+      [
+        29.87,
+        -4.281,
+        -1.943,
+        -2.543
+      ],
+      [
+        30.8,
+        -4.33,
+        -2.016,
+        -1.796
+      ],
+      [
+        31.73,
+        -4.316,
+        -2.103,
+        -1.048
+      ],
+      [
+        32.67,
+        -4.312,
+        -2.11,
+        -0.308
+      ],
+      [
+        33.6,
+        -4.315,
+        -2.11,
+        0.429
+      ],
+      [
+        34.53,
+        -4.315,
+        -2.108,
+        1.119
+      ],
+      [
+        35.47,
+        -4.177,
+        -1.629,
+        1.379
+      ],
+      [
+        36.4,
+        -4.096,
+        -1.074,
+        1.457
+      ],
+      [
+        37.33,
+        -4.048,
+        -0.594,
+        1.482
+      ],
+      [
+        38.27,
+        -4.021,
+        -0.26,
+        1.505
+      ],
+      [
+        39.2,
+        -4.002,
+        0.3,
+        1.558
+      ],
+      [
+        40.13,
+        -3.999,
+        0.861,
+        1.569
+      ],
+      [
+        41.07,
+        -3.999,
+        1.422,
+        1.571
+      ],
+      [
+        42.0,
+        -3.999,
+        1.983,
+        1.571
+      ],
+      [
+        42.93,
+        -3.999,
+        2.544,
+        1.571
+      ],
+      [
+        43.87,
+        -3.999,
+        3.105,
+        1.571
+      ],
+      [
+        44.8,
+        -3.999,
+        3.666,
+        1.571
+      ],
+      [
+        45.73,
+        -3.999,
+        4.227,
+        1.571
+      ],
+      [
+        46.67,
+        -3.999,
+        4.788,
+        1.571
+      ],
+      [
+        47.6,
+        -3.999,
+        5.308,
+        1.571
+      ],
+      [
+        48.53,
+        -4.0,
+        5.647,
+        1.571
+      ],
+      [
+        49.47,
+        -4.0,
+        5.679,
+        0.991
+      ],
+      [
+        50.4,
+        -3.987,
+        5.682,
+        0.322
+      ],
+      [
+        51.33,
+        -3.468,
+        5.776,
+        0.1
+      ],
+      [
+        52.27,
+        -2.909,
+        5.813,
+        0.048
+      ],
+      [
+        53.2,
+        -2.348,
+        5.836,
+        0.038
+      ],
+      [
+        54.13,
+        -1.787,
+        5.857,
+        0.037
+      ],
+      [
+        55.07,
+        -1.227,
+        5.878,
+        0.037
+      ],
+      [
+        56.0,
+        -0.666,
+        5.899,
+        0.037
+      ],
+      [
+        56.93,
+        -0.106,
+        5.92,
+        0.037
+      ],
+      [
+        57.87,
+        0.455,
+        5.941,
+        0.038
+      ],
+      [
+        58.8,
+        1.016,
+        5.963,
+        0.038
+      ],
+      [
+        59.73,
+        1.466,
+        5.98,
+        0.038
+      ],
+      [
+        60.67,
+        1.678,
+        5.988,
+        0.182
+      ],
+      [
+        61.6,
+        1.677,
+        5.987,
+        0.919
+      ],
+      [
+        62.53,
+        1.736,
+        6.222,
+        1.386
+      ],
+      [
+        63.47,
+        1.798,
+        6.779,
+        1.502
+      ],
+      [
+        64.4,
+        1.827,
+        7.339,
+        1.528
+      ],
+      [
+        65.33,
+        1.848,
+        7.85,
+        1.51
+      ],
+      [
+        66.27,
+        1.856,
+        7.944,
+        1.451
+      ],
+      [
+        67.2,
+        1.874,
+        8.037,
+        1.298
+      ],
+      [
+        68.13,
+        1.914,
+        8.122,
+        0.894
+      ],
+      [
+        69.07,
+        1.991,
+        8.166,
+        0.15
+      ],
+      [
+        70.0,
+        2.047,
+        8.152,
+        -0.354
+      ],
+      [
+        70.93,
+        2.032,
+        8.134,
+        -0.396
+      ],
+      [
+        71.87,
+        2.017,
+        8.116,
+        -0.438
+      ],
+      [
+        72.8,
+        2.0,
+        8.1,
+        -0.479
+      ],
+      [
+        73.7,
+        1.984,
+        8.084,
+        -0.52
+      ]
+    ],
+    "harness_events": [
+      "[mission] aborting 5.0s after first collision (t=73.72s, collisions=300)"
+    ],
+    "controller_output": [
+      "DBG 0.0 (-8.999787330627441, -10.799661636352539, 1.01377640714776) 0 normal 999.0 0.557 0.0 0.8",
+      "DBG 0.01666666753590107 (-8.999772071838379, -10.799637794494629, 1.0137756556806212) 0 normal 999.0 0.557 0.0 0.8",
+      "DBG 0.03333333507180214 (-8.999765396118164, -10.79963207244873, 1.0137742598761492) 0 normal 999.0 0.557 0.0 0.8",
+      "DBG 0.05000000260770321 (-8.999754905700684, -10.799612045288086, 1.013776468172471) 0 normal 1.32 0.557 0.0 0.8",
+      "DBG 0.06666667014360428 (-8.999743461608887, -10.799591064453125, 1.0137757324337189) 0 normal 1.32 0.557 0.0 0.8",
+      "DBG 0.08333333767950535 (-8.999737739562988, -10.799580574035645, 1.0142235180402985) 0 normal 1.32 0.557 0.0 0.8",
+      "DBG 0.10000000521540642 (-8.999730110168457, -10.799562454223633, 1.0153230043417454) 0 normal 1.32 0.556 0.0 0.8",
+      "DBG 0.11666667275130749 (-8.999724388122559, -10.799545288085938, 1.0171524151698828) 0 normal 1.32 0.554 0.0 0.8",
+      "DBG 0.13333334028720856 (-8.999714851379395, -10.79952621459961, 1.0196852293629672) 0 normal 1.32 0.551 0.0 0.8",
+      "DBG 0.15000000782310963 (-8.999709129333496, -10.799508094787598, 1.0229328368055275) 0 normal 1.32 0.548 0.0 0.8",
+      "DBG 0.1666666753590107 (-8.999700546264648, -10.799488067626953, 1.02689442492138) 0 normal 1.32 0.544 0.0 0.8",
+      "DBG 0.18333334289491177 (-8.999692916870117, -10.799469947814941, 1.0315757534608343) 0 normal 1.32 0.539 0.0 0.8",
+      "DBG 0.20000001043081284 (-8.999687194824219, -10.799450874328613, 1.0369670027789262) 0 normal 1.32 0.534 0.0 0.8",
+      "DBG 0.2166666779667139 (-8.999682426452637, -10.799428939819336, 1.0430683344773866) 0 normal 1.32 0.528 0.0 0.79",
+      "DBG 0.23333334550261497 (-8.999677658081055, -10.799410820007324, 1.049881992903973) 0 normal 1.32 0.521 0.0 0.78",
+      "DBG 0.25000001303851604 (-8.999670028686523, -10.799392700195312, 1.0574065300913955) 0 normal 1.32 0.513 0.0 0.77",
+      "DBG 0.2666666805744171 (-8.999664306640625, -10.7993745803833, 1.0656476696568025) 0 normal 1.32 0.505 0.0 0.76",
+      "DBG 0.2833333481103182 (-8.999652862548828, -10.79935073852539, 1.0746017411849043) 0 normal 1.32 0.496 0.0 0.74",
+      "DBG 0.30000001564621925 (-8.999640464782715, -10.799330711364746, 1.0842735499032659) 0 normal 1.32 0.487 0.0 0.73",
+      "DBG 0.3166666831821203 (-8.999628067016602, -10.799307823181152, 1.0946653743647818) 0 normal 1.32 0.476 0.0 0.71",
+      "DBG 0.3333333507180214 (-8.999617576599121, -10.799291610717773, 1.105775614794289) 0 normal 1.32 0.465 0.0 0.7",
+      "DBG 0.35000001825392246 (-8.999601364135742, -10.799274444580078, 1.1173203243543994) 0 normal 1.32 0.454 0.0 0.68",
+      "DBG 0.36666668578982353 (-8.999584197998047, -10.7992582321167, 1.1288835924420826) 0 normal 1.32 0.442 0.0 0.66",
+      "DBG 0.3833333533257246 (-8.999568939208984, -10.799235343933105, 1.1403073623982458) 0 normal 1.31 0.431 0.0 0.65",
+      "DBG 0.40000002086162567 (-8.999547004699707, -10.799209594726562, 1.151509593299965) 0 normal 1.31 0.419 0.0 0.63",
+      "DBG 0.41666668839752674 (-8.999536514282227, -10.799172401428223, 1.1624841030774338) 0 normal 1.31 0.408 0.0 0.61",
+      "DBG 0.4333333559334278 (-8.999519348144531, -10.799137115478516, 1.1732094275988993) 0 normal 1.31 0.398 0.0 0.6",
+      "DBG 0.4500000234693289 (-8.999500274658203, -10.799093246459961, 1.1836799143518955) 0 normal 1.31 0.387 0.0 0.58",
+      "DBG 0.46666669100522995 (-8.99948787689209, -10.799054145812988, 1.1938997713756534) 0 normal 1.31 0.377 0.0 0.57",
+      "DBG 0.483333358541131 (-8.999467849731445, -10.79901123046875, 1.2038669153688109) 0 normal 1.32 0.367 0.0 0.55",
+      "DBG 0.5000000260770321 (-8.999445915222168, -10.798967361450195, 1.213578511742946) 0 normal 1.32 0.357 0.0 0.54",
+      "DBG 0.5166666936129332 (-8.999435424804688, -10.79892349243164, 1.2230542772353248) 0 normal 1.32 0.348 0.6 0.52",
+      "DBG 0.5333333611488342 (-8.999421119689941, -10.798882484436035, 1.232284451214085) 0 normal 1.32 0.339 0.6 0.51",
+      "DBG 0.5500000286847353 (-8.999410629272461, -10.798833847045898, 1.2412784112997333) 0 normal 1.32 0.33 0.6 0.49",
+      "DBG 0.5666666962206364 (-8.999274253845215, -10.798422813415527, 1.2500250454507529) 0 normal 1.32 0.321 0.6 0.48",
+      "DBG 0.5833333637565374 (-8.998982429504395, -10.797513961791992, 1.2585459978226357) 0 normal 1.32 0.312 0.6 0.47",
+      "DBG 0.6000000312924385 (-8.998527526855469, -10.796070098876953, 1.2668192049751412) 0 normal 1.32 0.304 0.6 0.46",
+      "DBG 0.6166666988283396 (-8.997915267944336, -10.794085502624512, 1.274844132926885) 0 normal 1.32 0.296 0.6 0.44",
+      "DBG 0.6333333663642406 (-8.997169494628906, -10.791560173034668, 1.2826772246997613) 0 normal 1.32 0.289 0.6 0.43",
+      "DBG 0.6500000339001417 (-8.996285438537598, -10.788496971130371, 1.2903090692326888) 0 normal 1.32 0.281 0.6 0.42",
+      "DBG 73.05000380985439 (1.9959944486618042, 8.09518814086914, -0.49043705787693465) 5 avoid 0.4 2.06 0.1 -0.8",
+      "DBG 73.06667047739029 (1.995688557624817, 8.094900131225586, -0.49119576517481156) 5 avoid 0.4 2.061 0.1 -0.8",
+      "DBG 73.08333714492619 (1.9954006671905518, 8.094599723815918, -0.4918991398625581) 5 avoid 0.4 2.062 0.1 -0.8",
+      "DBG 73.10000381246209 (1.9950932264328003, 8.09427261352539, -0.4926525252671937) 5 avoid 0.4 2.062 0.1 -0.8",
+      "DBG 73.11667047999799 (1.9947646856307983, 8.094006538391113, -0.4934733095221819) 5 avoid 0.4 2.063 0.1 -0.8",
+      "DBG 73.1333371475339 (1.9944456815719604, 8.093692779541016, -0.4942567579595869) 5 avoid 0.4 2.064 0.1 -0.8",
+      "DBG 73.1500038150698 (1.9941328763961792, 8.093395233154297, -0.49502859912663605) 5 avoid 0.4 2.064 0.1 -0.8",
+      "DBG 73.1666704826057 (1.9938514232635498, 8.093099594116211, -0.4957169944730327) 5 avoid 0.4 2.065 0.1 -0.8",
+      "DBG 73.1833371501416 (1.9935355186462402, 8.09282112121582, -0.49649976025168857) 5 avoid 0.4 2.066 0.1 -0.8",
+      "DBG 73.2000038176775 (1.9932278394699097, 8.092525482177734, -0.49725346742648946) 5 avoid 0.4 2.066 0.1 -0.8",
+      "DBG 73.2166704852134 (1.9929225444793701, 8.092223167419434, -0.4980019385225741) 5 avoid 0.4 2.067 0.1 -0.8",
+      "DBG 73.2333371527493 (1.9926118850708008, 8.091933250427246, -0.49876695317923153) 5 avoid 0.4 2.068 0.1 -0.8",
+      "DBG 73.2500038202852 (1.992321491241455, 8.091629981994629, -0.4994726619182373) 5 avoid 0.4 2.068 0.1 -0.8",
+      "DBG 73.2666704878211 (1.9920152425765991, 8.091300010681152, -0.5002158643529843) 5 avoid 0.4 2.069 0.1 -0.8",
+      "DBG 73.283337155357 (1.991677165031433, 8.091042518615723, -0.5010586957498584) 5 avoid 0.4 2.07 0.1 -0.8",
+      "DBG 73.3000038228929 (1.9913586378097534, 8.090728759765625, -0.501836497227943) 5 avoid 0.4 2.07 0.1 -0.8",
+      "DBG 73.3166704904288 (1.9910430908203125, 8.090437889099121, -0.5026105842263434) 5 avoid 0.4 2.071 0.1 -0.8",
+      "DBG 73.3333371579647 (1.990760087966919, 8.090144157409668, -0.5032967803848057) 5 avoid 0.4 2.072 0.1 -0.8",
+      "DBG 73.35000382550061 (1.9904428720474243, 8.08986759185791, -0.5040765059031405) 5 avoid 0.4 2.072 0.1 -0.8",
+      "DBG 73.36667049303651 (1.9901318550109863, 8.089573860168457, -0.5048362913532674) 5 avoid 0.4 2.073 0.1 -0.8",
+      "DBG 73.38333716057241 (1.9898426532745361, 8.089289665222168, -0.5055400972313048) 5 avoid 0.41 2.074 0.1 -0.8",
+      "DBG 73.40000382810831 (1.989534616470337, 8.089007377624512, -0.5062937161492012) 5 avoid 0.41 2.074 0.1 -0.8",
+      "DBG 73.41667049564421 (1.9892512559890747, 8.088716506958008, -0.5069730421632405) 5 avoid 0.41 2.075 0.1 -0.8",
+      "DBG 73.43333716318011 (1.9889335632324219, 8.08837890625, -0.5077375743141335) 5 avoid 0.41 2.076 0.1 -0.8",
+      "DBG 73.45000383071601 (1.9885903596878052, 8.08812427520752, -0.5085884914123237) 5 avoid 0.41 2.076 0.1 -0.8",
+      "DBG 73.46667049825191 (1.9882688522338867, 8.087812423706055, -0.5093673709446752) 5 avoid 0.41 2.077 0.1 -0.8",
+      "DBG 73.48333716578782 (1.9879508018493652, 8.08752155303955, -0.5101424855289866) 5 avoid 0.41 2.078 0.1 -0.8",
+      "DBG 73.50000383332372 (1.9876688718795776, 8.087230682373047, -0.5108200928611446) 5 avoid 0.41 2.078 0.1 -0.8",
+      "DBG 73.51667050085962 (1.987344741821289, 8.086956024169922, -0.511612579226171) 5 avoid 0.41 2.079 0.1 -0.8",
+      "DBG 73.53333716839552 (1.9870251417160034, 8.08665943145752, -0.5123889363715494) 5 avoid 0.41 2.08 0.1 -0.8",
+      "DBG 73.55000383593142 (1.9867331981658936, 8.086376190185547, -0.513093616618094) 5 avoid 0.41 2.081 0.1 -0.8",
+      "DBG 73.56667050346732 (1.9864273071289062, 8.086100578308105, -0.5138368995324317) 5 avoid 0.41 2.081 0.1 -0.8",
+      "DBG 73.58333717100322 (1.986138939857483, 8.085805892944336, -0.5145257086626539) 5 avoid 0.41 2.082 0.1 -0.8",
+      "DBG 73.60000383853912 (1.9857957363128662, 8.08552074432373, -0.5153572767130673) 5 avoid 0.41 2.083 0.1 -0.8",
+      "DBG 73.61667050607502 (1.9854731559753418, 8.085220336914062, -0.5161346693667737) 5 avoid 0.41 2.083 0.1 -0.8",
+      "DBG 73.63333717361093 (1.985163688659668, 8.084921836853027, -0.516878049433049) 5 avoid 0.41 2.084 0.1 -0.8",
+      "DBG 73.65000384114683 (1.984846591949463, 8.084640502929688, -0.5176471504000155) 5 avoid 0.41 2.085 0.1 -0.8",
+      "DBG 73.66667050868273 (1.9845569133758545, 8.08434772491455, -0.5183341028759281) 5 avoid 0.41 2.085 0.1 -0.8",
+      "DBG 73.68333717621863 (1.9842078685760498, 8.08405590057373, -0.5191800712239172) 5 avoid 0.41 2.086 0.1 -0.8",
+      "DBG 73.70000384375453 (1.9839084148406982, 8.083782196044922, -0.5199019379857498) 5 avoid 0.41 2.087 0.1 -0.8"
+    ],
+    "controller_output_omitted_lines": 4343,
+    "wall_s": 108.2
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB55_a0_t1_test03",
+    "sim_seconds": 600.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 10.3528,
+    "collisions": 360,
+    "partners": [
+      "/World/arena_box_07"
+    ],
+    "first_collision_t": 68.717,
+    "time_to_goal_s": null,
+    "sim_time_s": 74.717,
+    "runtime_error": null,
+    "wall_s": 108.2,
+    "dbg_lines": 4423,
+    "test": 3
+  }
+}

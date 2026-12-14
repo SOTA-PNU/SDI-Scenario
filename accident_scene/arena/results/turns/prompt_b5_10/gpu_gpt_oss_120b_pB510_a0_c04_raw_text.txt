@@ -1,0 +1,47 @@
+<|channel|>analysis<|message|>Now we see that avoidance mode alternates direction based on rel angle; but we also have a bug: after leaving avoid mode, we resume normal path but the robot may be heading wrong direction (e.g., yaw large). Also we see at t ~8.0 sec, after avoid, we had a MOVE with v=0.0, w=-0.8 (turning in place) because e large -2.47 rad, causing spin. That may cause robot to spin and get hit.
+
+Maybe simpler: avoid mode should not just wait, but also steer away laterally, but we need to ensure we don't spin too much.
+
+Alternative: Use a simple potential field: combine goal direction with repulsive vector from nearest dynamic point. Compute desired heading = angle_to_goal + k * repulsive_angle, where repulsive pushes away.
+
+Simplify: compute vector to goal (gx, gy). Compute vector away from obstacle (ox, oy) = (x - closest_x, y - closest_y). Combine weighted sum: dir = normalize(goal_vec) + alpha * normalize(away_vec). Then compute e = wrap_angle(dir_angle - yaw). Use same speed law.
+
+Implement: when min_dyn < 0.8, set mode "avoid" but compute combined direction.
+
+Let's replace avoidance logic with that.
+
+Implementation details:
+
+if dyn_pts present and min_dyn < 0.8:
+
+    goal_vec = np.array([GOAL[0] - x, GOAL[1] - y])
+
+    away_vec = np.array([x - closest[0], y - closest[1]])
+
+    if np.linalg.norm(away_vec) < 1e-6: away_vec = np.array([0.0,0.0])
+
+    goal_dir = goal_vec / (np.linalg.norm(goal_vec)+1e-6)
+
+    away_dir = away_vec / (np.linalg.norm(away_vec)+1e-6)
+
+    combined = goal_dir + 0.7 * away_dir   # weight
+
+    desired_angle = math.atan2(combined[1], combined[0])
+
+    e = wrap_angle(desired_angle - yaw)
+
+    v = 0.3 (slow)
+
+    w = clamp(1.5*e, -0.8, 0.8)
+
+    return v,w,False
+
+When no close dynamic, normal path following.
+
+We can drop mode states altogether.
+
+Let's implement simpler: no mode, just compute combined direction when obstacle within threshold.
+
+Implement.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\n\nimport numpy as np\nimport heapq\n\n# ---------- helpers ----------\ndef wrap_angle(a):\n    return math.atan2(math.sin(a), math.cos(a))\n\ndef heuristic(a, b):\n    return math.hypot(b[0] - a[0], b[1] - a[1])\n\ndef a_star(start, goal, clearance_req=0.8, res=0.25):\n    wx0, wx1, wy0, wy1 = WALLS\n    min_x, min_y = wx0 + res, wy0 + res\n    max_x, max_y = wx1 - res, wy1 - res\n    def to_idx(p):\n        return int(round((p[0] - min_x) / res)), int(round((p[1] - min_y) / res))\n    def to_world(ix, iy):\n        return (min_x + ix * res, min_y + iy * res)\n    start_idx = to_idx(start)\n    goal_idx = to_idx(goal)\n    free = {}\n    def is_free(ix, iy):\n        key = (ix, iy)\n        if key in free:\n            return free[key]\n        x, y = to_world(ix, iy)\n        free[key] = map_clearance(x, y) >= clearance_req\n        return free[key]\n    open_set = []\n    heapq.heappush(open_set, (heuristic(start, goal), 0, start_idx, None))\n    came_from = {}\n    g_score = {start_idx: 0}\n    closed = set()\n    moves = [(-1,0,res),(1,0,res),(0,-1,res),(0,1,res),\n             (-1,-1,res*math.sqrt(2)),(1,-1,res*math.sqrt(2)),\n             (-1,1,res*math.sqrt(2)),(1,1,res*math.sqrt(2))]\n    while open_set:\n        _, cur_g, cur, parent = heapq.heappop(open_set)\n        if cur in closed:\n            continue\n        came_from[cur] = parent\n        if cur == goal_idx:\n            break\n        closed.add(cur)\n        for dx, dy, cost in moves:\n            nb = (cur[0]+dx, cur[1]+dy)\n            wx, wy = to_world(*nb)\n            if not (wx0 <= wx <= wx1 and wy0 <= wy <= wy1):\n                continue\n            if not is_free(*nb):\n                continue\n            tentative_g = cur_g + cost\n            if nb in g_score and tentative_g >= g_score[nb]:\n                continue\n            g_score[nb] = tentative_g\n            f = tentative_g + heuristic((wx, wy), goal)\n            heapq.heappush(open_set, (f, tentative_g, nb, cur))\n    if goal_idx not in came_from:\n        return []\n    path = []\n    cur = goal_idx\n    while cur is not None:\n        path.append(to_world(*cur))\n        cur = came_from[cur]\n    path.reverse()\n    return path\n\n# ---------- global state ----------\n_STATE = {\n    \"path\": None,\n    \"wp_idx\": 0,\n}\n\n# ---------- main controller ----------\ndef controller(t, pose, env):\n    x, y, yaw = pose\n\n    # planning once\n    if _STATE[\"path\"] is None:\n        raw = a_star((x, y), (GOAL[0], GOAL[1]), clearance_req=0.8, res=0.25)\n        if not raw:\n            print(\"DBG\", f\"{t:.2f}s NO_PATH\")\n            return 0.0, 0.0, True\n        raw[0] = (x, y)\n        raw[-1] = (GOAL[0], GOAL[1])\n        _STATE[\"path\"] = raw\n        _STATE[\"wp_idx\"] = 1\n        print(\"DBG\", f\"{t:.2f}s PATH_LEN {len(raw)}\")\n\n    # sensor fusion\n    pts_f = lidar2d_points(\"front\")\n    pts_b = lidar2d_points(\"back\")\n    if pts_f.size and pts_b.size:\n        pts = np.vstack([pts_f, pts_b])\n    else:\n        pts = pts_f if pts_f.size else pts_b\n    world_pts = to_world(pts, pose) if pts.size else np.zeros((0, 2))\n    dyn_pts = unmapped_points(world_pts, margin=0.05)\n    if dyn_pts.shape[0]:\n        dists = np.hypot(dyn_pts[:,0]-x, dyn_pts[:,1]-y)\n        min_dyn = float(dists.min())\n        closest = dyn_pts[np.argmin(dists)]\n    else:\n        min_dyn = float('inf')\n        closest = None\n\n    # reactive avoidance if a dynamic obstacle is nearer than 0.8 m\n    if min_dyn < 0.8 and closest is not None:\n        # blend goal direction with repulsion\n        goal_vec = np.array([GOAL[0]-x, GOAL[1]-y])\n        away_vec = np.array([x-closest[0], y-closest[1]])\n        if np.linalg.norm(away_vec) < 1e-3:\n            away_vec = np.zeros(2)\n        goal_dir = goal_vec / (np.linalg.norm(goal_vec)+1e-6)\n        away_dir = away_vec / (np.linalg.norm(away_vec)+1e-6)\n        combined = goal_dir + 0.7 * away_dir\n        desired_angle = math.atan2(combined[1], combined[0])\n        e = wrap_angle(desired_angle - yaw)\n        v = 0.3  # slow forward speed while sidestepping\n        w = max(-0.8, min(0.8, 1.5 * e))\n        print(\"DBG\", f\"{t:.2f}s AVOID dyn={min_dyn:.2f} e={e:.2f} cmd=({v:.2f},{w:.2f})\")\n        return v, w, False\n\n    # normal path following (verified law)\n    path = _STATE[\"path\"]\n    idx = _STATE[\"wp_idx\"]\n    while idx < len(path):\n        tx, ty = path[idx]\n        if math.hypot(tx - x, ty - y) < 0.35:\n            idx += 1\n        else:\n            break\n    _STATE[\"wp_idx\"] = idx\n\n    if idx >= len(path):\n        e = wrap_angle(GOAL[2] - yaw)\n        w = max(-0.6, min(0.6, 1.5 * e))\n        v = 0.0\n        done = abs(e) < 0.05\n        print(\"DBG\", f\"{t:.2f}s ALIGN e={e:.2f} cmd=({v:.2f},{w:.2f}) done={done}\")\n        return v, w, done\n\n    tx, ty = path[idx]\n    e = wrap_angle(math.atan2(ty - y, tx - x) - yaw)\n    dist = math.hypot(tx - x, ty - y)\n    if abs(e) > 0.35:\n        v = 0.0\n        w = max(-0.8, min(0.8, 1.5 * e))\n    else:\n        v = min(0.6, 0.5 * dist + 0.1)\n        w = max(-0.8, min(0.8, 1.5 * e))\n    print(\"DBG\", f\"{t:.2f}s MOVE wp={idx}/{len(path)-1} dist={dist:.2f} e={e:.2f} dyn={min_dyn:.2f} cmd=({v:.2f},{w:.2f})\")\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="}<|call|>

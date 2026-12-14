@@ -1,0 +1,45 @@
+<|channel|>analysis<|message|>Still failing. Something else: maybe the A* algorithm is too slow causing timeout? But we see repeated "path planning failed: a_star returned None" each step, meaning each call to _plan_path fails quickly, not timeout. The controller still runs each step, returning choose_command commands, but never reaches goal (still following choose_command with follow). The simulation runs for long time (1700s) because robot never reaches goal, perhaps stuck somewhere but still moving.
+
+But we see choose_command chooses follow with v positive? Actually obj_min values indicate map gap 0.72 etc, which is okay. The robot may be moving but not reaching goal due to path not set; but we still compute target_xy as GOAL in alignment case? Wait after failing to plan, we call choose_command(0,0,GOAL) and return that. That means robot stays still, but choose_command may still return non-zero follow because map clearance not blocked? In logs we see v_f=0, w_f=0 but choose_command returns follow with v maybe 0? Actually choose_command picks follow safe; if follow v=0 and safe, it may still return 0 speed? But obj_min=inf indicates no map obstacles? It might return 0 speed, but we see robot not moving. The logs show v maybe 0? Not printed.
+
+Thus robot never moves; simulation runs 1700s until timeout.
+
+We need a functional path. Perhaps we can avoid A* and instead use a simple potential field: just head to goal, let chooser avoid obstacles. In previous experiments, moving obstacles cause collisions; but static obstacles may be avoided because chooser will stop if map clearance insufficient. However without path planning, robot may get stuck at obstacles because chooser can't find alternative route; but maybe with small incremental moves and rotation it can navigate around obstacles? Not sure.
+
+Alternative: Use a simple wall-following: if map clearance ahead low, rotate.
+
+But implementing robust navigation is complex.
+
+Maybe we can cheat: Since moving obstacles are dynamic, but static obstacles layout known, we could predefine a safe corridor manually? Not allowed to hardcode coordinates? The rules say cannot handpick coordinates; but we could compute a simple Manhattan path: go east to some x, then north to y, using grid but ignoring obstacles; but then collisions.
+
+Given time, maybe we can rely on choose_command's ability to handle obstacles if we set a series of intermediate waypoints that are far apart (e.g., go to a series of safe points derived from map clearance sampling). Could sample points around start that are clear and move towards goal gradually by picking the farthest clear point in direction of goal that maintains clearance.
+
+Simplify: At each step, compute a target point = pose + step vector towards goal of length up to 1.0 m, but ensure segment from pose to target is clear via segment_clearance. If not clear, rotate direction a bit (e.g., sample angles) to find a clear direction. This is like a greedy planner that avoids static obstacles.
+
+Implement: In controller, if not aligning, compute direction to goal (dxg, dyg). Try to set target at distance min(1.0, d_goal) along that direction. Check segment_clearance(pose_xy, target) >= MIN_CLEARANCE. If yes, use that as target_xy. Else iterate over angles offset +-90 deg in steps (e.g., 15 deg) to find a clear segment. If none, stop.
+
+This avoids heavy A*.
+
+Let's implement this simple approach.
+
+We need to ensure moving obstacles waiting: choose_command will handle.
+
+Implement:
+
+- Compute direction angle to goal.
+
+- For offset in [0, +/-15°, +/-30°, +/-45°, +/-60°, +/-75°, +/-90°] (in radians), compute candidate target = pose_xy + dist * (cos(theta+offset), sin(...)) with dist = min(0.6, d_goal) maybe.
+
+- Check _segment_ok(pose_xy, candidate). If ok, set target_xy.
+
+- If none found, set target_xy = GOAL[:2] and v=0 (stop).
+
+Then compute v_follow,w_follow as before using target_xy.
+
+No need for global path.
+
+Implement.
+
+Let's code new controller replacing previous complex path.
+
+<|end|><|start|>assistant<|channel|>commentary to=functions.run_isaac_sim <|constrain|>json<|message|>{"code": "# [EDIT REGION] mission controller - modify ONLY this block\n# ===========================================================================\nimport math\n\n# Parameters\n_MIN_CLEARANCE = 0.5   # minimum centre clearance from static map for any motion segment\n_MAX_STEP = 0.8        # maximum distance to look ahead for a clear segment (m)\n_ANGLE_OFFSETS = [0.0, math.radians(15), -math.radians(15), math.radians(30), -math.radians(30),\n                  math.radians(45), -math.radians(45), math.radians(60), -math.radians(60),\n                  math.radians(75), -math.radians(75), math.radians(90), -math.radians(90)]\n\ndef _find_clear_target(pose_xy, goal_xy):\n    \"\"\"Return a target point reachable from pose_xy with clearance, preferring goal direction.\n    If none found within _MAX_STEP, returns None.\n    \"\"\"\n    dx = goal_xy[0] - pose_xy[0]\n    dy = goal_xy[1] - pose_xy[1]\n    base_angle = math.atan2(dy, dx)\n    dist_to_goal = math.hypot(dx, dy)\n    step = min(_MAX_STEP, dist_to_goal)\n    for off in _ANGLE_OFFSETS:\n        theta = base_angle + off\n        target = (pose_xy[0] + step * math.cos(theta), pose_xy[1] + step * math.sin(theta))\n        if segment_clearance(pose_xy, target) >= _MIN_CLEARANCE:\n            return target\n    return None\n\ndef _maybe_replan(t, info):\n    # Replanning logic based on prolonged map blockage (same as earlier)\n    global _block_start_t, _replan_pending\n    chosen = info.get('chosen')\n    follow = info.get('candidates', {}).get('follow', {})\n    if chosen == 'stop' and follow.get('t_hit_map') is not None:\n        if _block_start_t is None:\n            _block_start_t = t\n        elif t - _block_start_t > 10.0:\n            _replan_pending = True\n            _block_start_t = None\n    else:\n        _block_start_t = None\n\n# state for blockage detection\n_block_start_t = None\n_replan_pending = False\n\ndef controller(t, pose, env):\n    # Goal alignment / termination\n    dxg, dyg = GOAL[0] - pose[0], GOAL[1] - pose[1]\n    d_goal = math.hypot(dxg, dyg)\n    e_yaw = math.atan2(math.sin(GOAL[2] - pose[2]), math.cos(GOAL[2] - pose[2]))\n    if d_goal <= 0.5:\n        if abs(e_yaw) > 0.15:\n            v_f, w_f = 0.0, max(-0.4, min(0.4, 1.5 * e_yaw))\n            v, w, info = choose_command(v_f, w_f, GOAL[:2])\n            _maybe_replan(t, info)\n            return v, w, False\n        else:\n            v, w, info = choose_command(0.0, 0.0, GOAL[:2])\n            done = (abs(v) < 1e-6 and abs(w) < 1e-6)\n            _maybe_replan(t, info)\n            return v, w, done\n    # Find a clear short‑range target towards the goal\n    target = _find_clear_target((pose[0], pose[1]), (GOAL[0], GOAL[1]))\n    if target is None:\n        # no clear direction – ask chooser to stop\n        v, w, info = choose_command(0.0, 0.0, GOAL[:2])\n        _maybe_replan(t, info)\n        return v, w, False\n    # Compute follow command towards the chosen target\n    dx = target[0] - pose[0]\n    dy = target[1] - pose[1]\n    dist = math.hypot(dx, dy)\n    e = math.atan2(dy, dx) - pose[2]\n    e = math.atan2(math.sin(e), math.cos(e))\n    if abs(e) > 0.35:\n        v_f, w_f = 0.0, max(-0.4, min(0.4, 1.5 * e))\n    else:\n        v_f = min(0.3, 0.5 * dist + 0.1)\n        w_f = max(-0.4, min(0.4, 1.5 * e))\n    v, w, info = choose_command(v_f, w_f, target)\n    _maybe_replan(t, info)\n    return v, w, False\n\n# ========================= [END EDIT REGION] ==============================="}<|call|>

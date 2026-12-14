@@ -1,0 +1,659 @@
+{
+  "tool_call": {
+    "id": "chatcmpl-tool-9e87c6fabd854760",
+    "type": "function",
+    "function": {
+      "name": "run_isaac_sim",
+      "arguments": "{\"code\": \"\\ndef controller(t, pose, env):\\n    \\\"\\\"\\\"Find a high\\u2011clearance intermediate waypoint (grid search) and then head\\n    to GOAL, adding lateral detours when static clearance ahead is insufficient.\\n    Simple dynamic obstacle avoidance is also included.\\n    \\\"\\\"\\\"\\n    import math, numpy as np\\n    MIN_CLEAR = 1.1\\n    DETOUR_OFFSET = 2.0\\n    # ---- persistent state ----\\n    if not hasattr(controller, \\\"midpoint\\\"):\\n        wx0, wx1, wy0, wy1 = WALLS\\n        xs = np.arange(wx0 + 1.0, wx1, 1.0)\\n        ys = np.arange(wy0 + 1.0, wy1, 1.0)\\n        best = None\\n        best_val = -1.0\\n        for x in xs:\\n            for y in ys:\\n                c = map_clearance(float(x), float(y))\\n                if c > best_val:\\n                    best_val = c\\n                    best = (float(x), float(y))\\n        controller.midpoint = best\\n        controller.stage = 0  # 0 -> go to midpoint, 1 -> go to goal\\n        controller.current_detour = None\\n    # ---- dynamic obstacle detection (optional) ----\\n    obs_dyn = False\\n    turn_dir_dyn = 0.0\\n    try:\\n        pts = []\\n        f = lidar2d_points(\\\"front\\\")\\n        b = lidar2d_points(\\\"back\\\")\\n        if f.size:\\n            pts.append(f)\\n        if b.size:\\n            pts.append(b)\\n        if pts:\\n            pts = np.concatenate(pts)\\n            world_pts = to_world(pts, pose)\\n            dyn = unmapped_points(world_pts, margin=0.2)\\n            if dyn.shape[0]:\\n                rel = np.dot(dyn[:, :2] - np.array(pose[:2]),\\n                             np.array([[math.cos(-pose[2]), -math.sin(-pose[2])],\\n                                       [math.sin(-pose[2]),  math.cos(-pose[2])]]))\\n                dists = np.hypot(rel[:, 0], rel[:, 1])\\n                angles = np.arctan2(rel[:, 1], rel[:, 0])\\n                mask = (dists < 0.8) & (np.abs(angles) < math.radians(60))\\n                if mask.any():\\n                    obs_dyn = True\\n                    turn_dir_dyn = -math.copysign(1.0, np.mean(angles[mask]))\\n    except Exception:\\n        pass\\n    # ---- static clearance ahead ----\\n    ahead = 0.5\\n    fx = pose[0] + ahead * math.cos(pose[2])\\n    fy = pose[1] + ahead * math.sin(pose[2])\\n    obs_static = map_clearance(fx, fy) < MIN_CLEAR\\n    # ---- select target ----\\n    if controller.current_detour is not None:\\n        target = controller.current_detour\\n    else:\\n        if controller.stage == 0:\\n            target = controller.midpoint\\n        else:\\n            target = (GOAL[0], GOAL[1])\\n    # check if reached target\\n    if math.hypot(target[0] - pose[0], target[1] - pose[1]) < 0.35:\\n        controller.current_detour = None\\n        if controller.stage == 0:\\n            controller.stage = 1\\n            target = (GOAL[0], GOAL[1])\\n        else:\\n            target = (GOAL[0], GOAL[1])\\n    # if static clearance ahead is bad, generate a lateral detour\\n    if obs_static and controller.current_detour is None:\\n        # generate detour perpendicular to direction to target\\n        dx = target[0] - pose[0]\\n        dy = target[1] - pose[1]\\n        length = math.hypot(dx, dy)\\n        if length == 0:\\n            detour = target\\n        else:\\n            perp1 = (-dy / length, dx / length)\\n            perp2 = (dy / length, -dx / length)\\n            offset = DETOUR_OFFSET\\n            detour = None\\n            for _ in range(5):\\n                cand1 = (pose[0] + perp1[0] * offset, pose[1] + perp1[1] * offset)\\n                cand2 = (pose[0] + perp2[0] * offset, pose[1] + perp2[1] * offset)\\n                def good(c):\\n                    return (map_clearance(c[0], c[1]) >= MIN_CLEAR and\\n                            segment_clearance((pose[0], pose[1]), c) >= MIN_CLEAR and\\n                            segment_clearance(c, target) >= MIN_CLEAR)\\n                if good(cand1):\\n                    detour = cand1\\n                    break\\n                if good(cand2):\\n                    detour = cand2\\n                    break\\n                offset *= 1.5\\n            if detour is None:\\n                detour = target\\n        controller.current_detour = detour\\n        target = detour\\n    # ---- final alignment ----\\n    if controller.stage == 1 and math.hypot(GOAL[0] - pose[0], GOAL[1] - pose[1]) < 0.25:\\n        e = (GOAL[2] - pose[2] + math.pi) % (2 * math.pi) - math.pi\\n        w = max(-0.6, min(0.6, 1.5 * e))\\n        v = 0.0\\n        done = abs(e) < 0.05\\n        print(\\\"DBG\\\", t, pose, \\\"align\\\", e, v, w, done)\\n        return v, w, done\\n    # ---- control law toward target ----\\n    tx, ty = target\\n    e = (math.atan2(ty - pose[1], tx - pose[0]) - pose[2] + math.pi) % (2 * math.pi) - math.pi\\n    dist = math.hypot(tx - pose[0], ty - pose[1])\\n    if abs(e) > 0.35:\\n        v_cmd = 0.0\\n    else:\\n        v_cmd = min(0.6, 0.5 * dist + 0.1)\\n    w_cmd = max(-0.8, min(0.8, 1.5 * e))\\n    if obs_dyn:\\n        v_cmd = 0.0\\n        w_cmd = max(-0.8, min(0.8, 0.8 * turn_dir_dyn))\\n    print(\\\"DBG\\\", t, pose, \\\"target\\\", target, \\\"obs_static\\\", obs_static, \\\"obs_dyn\\\", obs_dyn, \\\"cmd\\\", v_cmd, w_cmd)\\n    return v_cmd, w_cmd, False\\n\", \"sim_seconds\": 300}"
+    }
+  },
+  "arguments": {
+    "code": "\ndef controller(t, pose, env):\n    \"\"\"Find a high‑clearance intermediate waypoint (grid search) and then head\n    to GOAL, adding lateral detours when static clearance ahead is insufficient.\n    Simple dynamic obstacle avoidance is also included.\n    \"\"\"\n    import math, numpy as np\n    MIN_CLEAR = 1.1\n    DETOUR_OFFSET = 2.0\n    # ---- persistent state ----\n    if not hasattr(controller, \"midpoint\"):\n        wx0, wx1, wy0, wy1 = WALLS\n        xs = np.arange(wx0 + 1.0, wx1, 1.0)\n        ys = np.arange(wy0 + 1.0, wy1, 1.0)\n        best = None\n        best_val = -1.0\n        for x in xs:\n            for y in ys:\n                c = map_clearance(float(x), float(y))\n                if c > best_val:\n                    best_val = c\n                    best = (float(x), float(y))\n        controller.midpoint = best\n        controller.stage = 0  # 0 -> go to midpoint, 1 -> go to goal\n        controller.current_detour = None\n    # ---- dynamic obstacle detection (optional) ----\n    obs_dyn = False\n    turn_dir_dyn = 0.0\n    try:\n        pts = []\n        f = lidar2d_points(\"front\")\n        b = lidar2d_points(\"back\")\n        if f.size:\n            pts.append(f)\n        if b.size:\n            pts.append(b)\n        if pts:\n            pts = np.concatenate(pts)\n            world_pts = to_world(pts, pose)\n            dyn = unmapped_points(world_pts, margin=0.2)\n            if dyn.shape[0]:\n                rel = np.dot(dyn[:, :2] - np.array(pose[:2]),\n                             np.array([[math.cos(-pose[2]), -math.sin(-pose[2])],\n                                       [math.sin(-pose[2]),  math.cos(-pose[2])]]))\n                dists = np.hypot(rel[:, 0], rel[:, 1])\n                angles = np.arctan2(rel[:, 1], rel[:, 0])\n                mask = (dists < 0.8) & (np.abs(angles) < math.radians(60))\n                if mask.any():\n                    obs_dyn = True\n                    turn_dir_dyn = -math.copysign(1.0, np.mean(angles[mask]))\n    except Exception:\n        pass\n    # ---- static clearance ahead ----\n    ahead = 0.5\n    fx = pose[0] + ahead * math.cos(pose[2])\n    fy = pose[1] + ahead * math.sin(pose[2])\n    obs_static = map_clearance(fx, fy) < MIN_CLEAR\n    # ---- select target ----\n    if controller.current_detour is not None:\n        target = controller.current_detour\n    else:\n        if controller.stage == 0:\n            target = controller.midpoint\n        else:\n            target = (GOAL[0], GOAL[1])\n    # check if reached target\n    if math.hypot(target[0] - pose[0], target[1] - pose[1]) < 0.35:\n        controller.current_detour = None\n        if controller.stage == 0:\n            controller.stage = 1\n            target = (GOAL[0], GOAL[1])\n        else:\n            target = (GOAL[0], GOAL[1])\n    # if static clearance ahead is bad, generate a lateral detour\n    if obs_static and controller.current_detour is None:\n        # generate detour perpendicular to direction to target\n        dx = target[0] - pose[0]\n        dy = target[1] - pose[1]\n        length = math.hypot(dx, dy)\n        if length == 0:\n            detour = target\n        else:\n            perp1 = (-dy / length, dx / length)\n            perp2 = (dy / length, -dx / length)\n            offset = DETOUR_OFFSET\n            detour = None\n            for _ in range(5):\n                cand1 = (pose[0] + perp1[0] * offset, pose[1] + perp1[1] * offset)\n                cand2 = (pose[0] + perp2[0] * offset, pose[1] + perp2[1] * offset)\n                def good(c):\n                    return (map_clearance(c[0], c[1]) >= MIN_CLEAR and\n                            segment_clearance((pose[0], pose[1]), c) >= MIN_CLEAR and\n                            segment_clearance(c, target) >= MIN_CLEAR)\n                if good(cand1):\n                    detour = cand1\n                    break\n                if good(cand2):\n                    detour = cand2\n                    break\n                offset *= 1.5\n            if detour is None:\n                detour = target\n        controller.current_detour = detour\n        target = detour\n    # ---- final alignment ----\n    if controller.stage == 1 and math.hypot(GOAL[0] - pose[0], GOAL[1] - pose[1]) < 0.25:\n        e = (GOAL[2] - pose[2] + math.pi) % (2 * math.pi) - math.pi\n        w = max(-0.6, min(0.6, 1.5 * e))\n        v = 0.0\n        done = abs(e) < 0.05\n        print(\"DBG\", t, pose, \"align\", e, v, w, done)\n        return v, w, done\n    # ---- control law toward target ----\n    tx, ty = target\n    e = (math.atan2(ty - pose[1], tx - pose[0]) - pose[2] + math.pi) % (2 * math.pi) - math.pi\n    dist = math.hypot(tx - pose[0], ty - pose[1])\n    if abs(e) > 0.35:\n        v_cmd = 0.0\n    else:\n        v_cmd = min(0.6, 0.5 * dist + 0.1)\n    w_cmd = max(-0.8, min(0.8, 1.5 * e))\n    if obs_dyn:\n        v_cmd = 0.0\n        w_cmd = max(-0.8, min(0.8, 0.8 * turn_dir_dyn))\n    print(\"DBG\", t, pose, \"target\", target, \"obs_static\", obs_static, \"obs_dyn\", obs_dyn, \"cmd\", v_cmd, w_cmd)\n    return v_cmd, w_cmd, False\n",
+    "sim_seconds": 300
+  },
+  "result": {
+    "test": 7,
+    "static_check": "ok",
+    "sim_seconds": 300.0,
+    "result": {
+      "level": "accident_arena",
+      "variant": "gpu_gpt_oss_120b_pB56_a1_t1_test07",
+      "verdict": "fail",
+      "goal": {
+        "x": 8.0,
+        "y": 16.5,
+        "yaw": 1.0138
+      },
+      "criteria": {
+        "position_tolerance_m": 0.75,
+        "yaw_tolerance_rad": 0.26,
+        "max_time_to_goal_s": null,
+        "timeout_s": 300.0,
+        "no_collision": true
+      },
+      "oracles": [
+        {
+          "name": "reached_goal",
+          "passed": false,
+          "reason": "not_at_goal",
+          "detail": "final_dist=26.169m (tol 0.75), yaw_err=0.083rad (tol 0.26)"
+        },
+        {
+          "name": "no_collision",
+          "passed": false,
+          "reason": "collision",
+          "detail": "collision_count=221, partners=['/World/arena_box_00']"
+        }
+      ],
+      "metrics": {
+        "time_to_goal_s": null,
+        "min_goal_dist_m": 26.2756,
+        "final_dist_m": 26.169,
+        "final_yaw_err_rad": 0.083,
+        "final_pose": [
+          -5.3837,
+          -5.9876,
+          0.9308
+        ],
+        "collision_count": 221,
+        "collision_partners": [
+          "/World/arena_box_00"
+        ],
+        "first_collision_t": 6.9,
+        "sim_time_s": 12.9,
+        "wall_time_s": 10.7,
+        "frames": 774
+      },
+      "aborted_after_collision": true,
+      "seed": 42,
+      "_wall_s": 34.1
+    },
+    "trajectory": [
+      [
+        0.0,
+        -9.0,
+        -10.8,
+        1.014
+      ],
+      [
+        0.15,
+        -8.995,
+        -10.793,
+        1.006
+      ],
+      [
+        0.3,
+        -8.969,
+        -10.751,
+        0.99
+      ],
+      [
+        0.45,
+        -8.921,
+        -10.68,
+        0.975
+      ],
+      [
+        0.6,
+        -8.869,
+        -10.605,
+        0.964
+      ],
+      [
+        0.75,
+        -8.818,
+        -10.531,
+        0.955
+      ],
+      [
+        0.9,
+        -8.765,
+        -10.458,
+        0.948
+      ],
+      [
+        1.05,
+        -8.712,
+        -10.385,
+        0.942
+      ],
+      [
+        1.2,
+        -8.659,
+        -10.312,
+        0.938
+      ],
+      [
+        1.35,
+        -8.606,
+        -10.239,
+        0.935
+      ],
+      [
+        1.5,
+        -8.552,
+        -10.167,
+        0.932
+      ],
+      [
+        1.65,
+        -8.498,
+        -10.095,
+        0.93
+      ],
+      [
+        1.8,
+        -8.444,
+        -10.022,
+        0.929
+      ],
+      [
+        1.95,
+        -8.39,
+        -9.95,
+        0.928
+      ],
+      [
+        2.1,
+        -8.336,
+        -9.878,
+        0.928
+      ],
+      [
+        2.25,
+        -8.282,
+        -9.806,
+        0.927
+      ],
+      [
+        2.4,
+        -8.228,
+        -9.734,
+        0.927
+      ],
+      [
+        2.55,
+        -8.174,
+        -9.662,
+        0.927
+      ],
+      [
+        2.7,
+        -8.12,
+        -9.589,
+        0.927
+      ],
+      [
+        2.85,
+        -8.066,
+        -9.517,
+        0.927
+      ],
+      [
+        3.0,
+        -8.012,
+        -9.445,
+        0.927
+      ],
+      [
+        3.15,
+        -7.958,
+        -9.373,
+        0.927
+      ],
+      [
+        3.3,
+        -7.904,
+        -9.301,
+        0.927
+      ],
+      [
+        3.45,
+        -7.849,
+        -9.229,
+        0.927
+      ],
+      [
+        3.6,
+        -7.795,
+        -9.156,
+        0.927
+      ],
+      [
+        3.75,
+        -7.741,
+        -9.084,
+        0.927
+      ],
+      [
+        3.9,
+        -7.687,
+        -9.012,
+        0.927
+      ],
+      [
+        4.05,
+        -7.633,
+        -8.94,
+        0.927
+      ],
+      [
+        4.2,
+        -7.579,
+        -8.868,
+        0.927
+      ],
+      [
+        4.35,
+        -7.525,
+        -8.796,
+        0.927
+      ],
+      [
+        4.5,
+        -7.471,
+        -8.723,
+        0.927
+      ],
+      [
+        4.65,
+        -7.417,
+        -8.651,
+        0.927
+      ],
+      [
+        4.8,
+        -7.363,
+        -8.579,
+        0.927
+      ],
+      [
+        4.95,
+        -7.309,
+        -8.507,
+        0.927
+      ],
+      [
+        5.1,
+        -7.255,
+        -8.435,
+        0.927
+      ],
+      [
+        5.25,
+        -7.2,
+        -8.362,
+        0.927
+      ],
+      [
+        5.4,
+        -7.146,
+        -8.29,
+        0.927
+      ],
+      [
+        5.55,
+        -7.092,
+        -8.218,
+        0.927
+      ],
+      [
+        5.7,
+        -7.038,
+        -8.146,
+        0.927
+      ],
+      [
+        5.85,
+        -6.984,
+        -8.074,
+        0.927
+      ],
+      [
+        6.0,
+        -6.93,
+        -8.002,
+        0.927
+      ],
+      [
+        6.15,
+        -6.876,
+        -7.929,
+        0.927
+      ],
+      [
+        6.3,
+        -6.822,
+        -7.857,
+        0.927
+      ],
+      [
+        6.45,
+        -6.768,
+        -7.785,
+        0.927
+      ],
+      [
+        6.6,
+        -6.714,
+        -7.713,
+        0.927
+      ],
+      [
+        6.75,
+        -6.66,
+        -7.641,
+        0.927
+      ],
+      [
+        6.9,
+        -6.606,
+        -7.569,
+        0.927
+      ],
+      [
+        7.05,
+        -6.554,
+        -7.511,
+        0.942
+      ],
+      [
+        7.2,
+        -6.517,
+        -7.508,
+        0.973
+      ],
+      [
+        7.35,
+        -6.487,
+        -7.508,
+        0.965
+      ],
+      [
+        7.5,
+        -6.458,
+        -7.51,
+        0.948
+      ],
+      [
+        7.65,
+        -6.429,
+        -7.511,
+        0.936
+      ],
+      [
+        7.8,
+        -6.4,
+        -7.512,
+        0.923
+      ],
+      [
+        7.95,
+        -6.372,
+        -7.513,
+        0.916
+      ],
+      [
+        8.1,
+        -6.344,
+        -7.513,
+        0.909
+      ],
+      [
+        8.25,
+        -6.311,
+        -7.491,
+        0.956
+      ],
+      [
+        8.4,
+        -6.273,
+        -7.44,
+        1.048
+      ],
+      [
+        8.55,
+        -6.242,
+        -7.387,
+        1.16
+      ],
+      [
+        8.7,
+        -6.223,
+        -7.344,
+        1.311
+      ],
+      [
+        8.85,
+        -6.216,
+        -7.313,
+        1.432
+      ],
+      [
+        9.0,
+        -6.215,
+        -7.306,
+        1.415
+      ],
+      [
+        9.15,
+        -6.215,
+        -7.306,
+        1.316
+      ],
+      [
+        9.3,
+        -6.214,
+        -7.31,
+        1.264
+      ],
+      [
+        9.45,
+        -6.207,
+        -7.293,
+        1.239
+      ],
+      [
+        9.6,
+        -6.187,
+        -7.236,
+        1.232
+      ],
+      [
+        9.75,
+        -6.154,
+        -7.152,
+        1.171
+      ],
+      [
+        9.9,
+        -6.117,
+        -7.07,
+        1.117
+      ],
+      [
+        10.05,
+        -6.075,
+        -6.99,
+        1.074
+      ],
+      [
+        10.2,
+        -6.031,
+        -6.912,
+        1.041
+      ],
+      [
+        10.35,
+        -5.984,
+        -6.835,
+        1.016
+      ],
+      [
+        10.5,
+        -5.936,
+        -6.759,
+        0.996
+      ],
+      [
+        10.65,
+        -5.886,
+        -6.684,
+        0.98
+      ],
+      [
+        10.8,
+        -5.835,
+        -6.609,
+        0.968
+      ],
+      [
+        10.95,
+        -5.784,
+        -6.535,
+        0.958
+      ],
+      [
+        11.1,
+        -5.732,
+        -6.462,
+        0.951
+      ],
+      [
+        11.25,
+        -5.679,
+        -6.388,
+        0.945
+      ],
+      [
+        11.4,
+        -5.626,
+        -6.316,
+        0.941
+      ],
+      [
+        11.55,
+        -5.573,
+        -6.243,
+        0.937
+      ],
+      [
+        11.7,
+        -5.519,
+        -6.17,
+        0.934
+      ],
+      [
+        11.9,
+        -5.448,
+        -6.074,
+        0.932
+      ]
+    ],
+    "harness_events": [
+      "[mission] aborting 5.0s after first collision (t=11.90s, collisions=221)"
+    ],
+    "controller_output": [
+      "DBG 0.0 (-8.999787330627441, -10.799661636352539, 1.01377640714776) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12789002401277694",
+      "DBG 0.01666666753590107 (-8.999772071838379, -10.799637794494629, 1.0137756556806212) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12788902295168159",
+      "DBG 0.03333333507180214 (-8.999765396118164, -10.79963207244873, 1.0137742598761492) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12788681201633878",
+      "DBG 0.05000000260770321 (-8.999754905700684, -10.799612045288086, 1.013776468172471) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.1278903443124424",
+      "DBG 0.06666667014360428 (-8.999743461608887, -10.799591064453125, 1.0137757324337189) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12788944879787723",
+      "DBG 0.08333333767950535 (-8.999478340148926, -10.79916763305664, 1.0133069901656733) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12718886323692957",
+      "DBG 0.10000000521540642 (-8.998916625976562, -10.7982759475708, 1.012159670443602) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12547304051130137",
+      "DBG 0.11666667275130749 (-8.998058319091797, -10.79691219329834, 1.0103477294952976) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.12276305534677578",
+      "DBG 0.13333334028720856 (-8.996906280517578, -10.795088768005371, 1.0083710788428837) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.11980846210873852",
+      "DBG 0.15000000782310963 (-8.995452880859375, -10.792795181274414, 1.0064134504113635) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.1168848707363086",
+      "DBG 0.1666666753590107 (-8.993700981140137, -10.790040016174316, 1.0044954519303162) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.11402302017590293",
+      "DBG 0.18333334289491177 (-8.991640090942383, -10.78681755065918, 1.002635061205183) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.1112495749701834",
+      "DBG 0.20000001043081284 (-8.989276885986328, -10.783129692077637, 1.0008136806790926) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.10853689797758337",
+      "DBG 0.2166666779667139 (-8.986607551574707, -10.77898120880127, 0.9990366478160332) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.10589263623688039",
+      "DBG 0.23333334550261497 (-8.98362922668457, -10.774370193481445, 0.9972937029611142) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.1033013325826675",
+      "DBG 0.25000001303851604 (-8.980340003967285, -10.769301414489746, 0.9955360732360208) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.10068956213021174",
+      "DBG 0.2666666805744171 (-8.976737022399902, -10.763772010803223, 0.9937122295755919) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.09797999879811115",
+      "DBG 0.2833333481103182 (-8.972817420959473, -10.757783889770508, 0.9918080879044281) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.09515130919662429",
+      "DBG 0.30000001564621925 (-8.968585014343262, -10.751337051391602, 0.9899096954157806) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.09233275427639831",
+      "DBG 0.3166666831821203 (-8.96403694152832, -10.744434356689453, 0.9880781865798577) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.08961579368775174",
+      "DBG 0.3333333507180214 (-8.959169387817383, -10.737074851989746, 0.9862947393624253) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.08697204550623927",
+      "DBG 0.35000001825392246 (-8.953985214233398, -10.729260444641113, 0.9845688654057864) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.08441585094372428",
+      "DBG 0.36666668578982353 (-8.948476791381836, -10.720990180969238, 0.9828821650506101) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.08191927437961799",
+      "DBG 0.3833333533257246 (-8.942911148071289, -10.712666511535645, 0.9812773787770589) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.07954474862311955",
+      "DBG 0.40000002086162567 (-8.93732738494873, -10.704352378845215, 0.9796678397674833) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.07716187872556501",
+      "DBG 0.41666668839752674 (-8.931731224060059, -10.696043014526367, 0.978115599940993) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0748641980604341",
+      "DBG 0.4333333559334278 (-8.92612361907959, -10.68774127960205, 0.9765920659349503) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0726087572064893",
+      "DBG 0.4500000234693289 (-8.920504570007324, -10.679450035095215, 0.9751219892280617) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.07043257695215677",
+      "DBG 0.46666669100522995 (-8.914870262145996, -10.671167373657227, 0.9736999641760556) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0683274301634651",
+      "DBG 0.483333358541131 (-8.909225463867188, -10.662891387939453, 0.9723041236008708) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.06626082002886657",
+      "DBG 0.5000000260770321 (-8.903572082519531, -10.654624938964844, 0.9709568146384454) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0642662547743158",
+      "DBG 0.5166666936129332 (-8.897905349731445, -10.646363258361816, 0.9696366883032674) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.062311650923148054",
+      "DBG 0.5333333611488342 (-8.892230987548828, -10.63810920715332, 0.9683517943675388) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.06040925869479552",
+      "DBG 0.5500000286847353 (-8.88654899597168, -10.629866600036621, 0.9671116267732913) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.058573177279045874",
+      "DBG 0.5666666962206364 (-8.880855560302734, -10.621625900268555, 0.9659126343956098) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.05679824321181415",
+      "DBG 0.5833333637565374 (-8.875142097473145, -10.61338996887207, 0.9647425716982253) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.055065557839573565",
+      "DBG 0.6000000312924385 (-8.869425773620605, -10.605165481567383, 0.9636001646043407) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.05337380966905747",
+      "DBG 0.6166666988283396 (-8.863701820373535, -10.596944808959961, 0.9624885099184824) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.05172768992308474",
+      "DBG 0.6333333663642406 (-8.857966423034668, -10.588728904724121, 0.961419758474839) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.05014520034052694",
+      "DBG 0.6500000339001417 (-8.852224349975586, -10.580520629882812, 0.9603725955521405) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.04859449780775549",
+      "DBG 11.233333919197321 (-5.684963703155518, -6.396583080291748, 0.9455741602528331) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.024266875164791868",
+      "DBG 11.250000586733222 (-5.679093837738037, -6.388464450836182, 0.9450049314122019) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.023425196998670295",
+      "DBG 11.266667254269123 (-5.673221588134766, -6.380350112915039, 0.9444551615506955) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.02261236674356537",
+      "DBG 11.283333921805024 (-5.66734504699707, -6.372237205505371, 0.9439222490959583) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0218244959948648",
+      "DBG 11.300000589340925 (-5.6614603996276855, -6.364126205444336, 0.9433996468751216) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.021051499488882408",
+      "DBG 11.316667256876826 (-5.655574321746826, -6.356020450592041, 0.9428960057688395) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.020306617522081405",
+      "DBG 11.333333924412727 (-5.649684429168701, -6.347914695739746, 0.9424056773586394) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.019581474069055194",
+      "DBG 11.350000591948628 (-5.643789291381836, -6.339810848236084, 0.941932153620756) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.018881125746079475",
+      "DBG 11.36666725948453 (-5.63789176940918, -6.3317131996154785, 0.9414700667866029) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.018197498433526693",
+      "DBG 11.38333392702043 (-5.6319899559021, -6.323615550994873, 0.9410121649677958) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.017519886352050484",
+      "DBG 11.400000594556332 (-5.626083850860596, -6.315521717071533, 0.9405765008190866) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.016875187180068085",
+      "DBG 11.416667262092233 (-5.620176315307617, -6.307430744171143, 0.9401484090166518) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.01624162922727823",
+      "DBG 11.433333929628134 (-5.614264488220215, -6.299342155456543, 0.9397377916281374) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.015633906034074663",
+      "DBG 11.450000597164035 (-5.608349800109863, -6.291255950927734, 0.9393281458095273) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.015027353708501945",
+      "DBG 11.466667264699936 (-5.602429389953613, -6.283167839050293, 0.9389427316821034) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.014456883875380466",
+      "DBG 11.483333932235837 (-5.596508979797363, -6.27508544921875, 0.9385598004375393) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.013889874425145221",
+      "DBG 11.500000599771738 (-5.590585708618164, -6.267007827758789, 0.9381848208036622) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.013334391159477432",
+      "DBG 11.51666726730764 (-5.584657669067383, -6.2589287757873535, 0.9378229931806527) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.012798407539131418",
+      "DBG 11.53333393484354 (-5.578725814819336, -6.250852584838867, 0.937472513804913) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.012279073988652911",
+      "DBG 11.550000602379441 (-5.572793006896973, -6.242779731750488, 0.9371280894317235) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.011768609847911726",
+      "DBG 11.566667269915342 (-5.566858291625977, -6.234710216522217, 0.9367942985647391) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.011273821657317828",
+      "DBG 11.583333937451243 (-5.560919761657715, -6.226640701293945, 0.9364726774379887) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.01079705073578796",
+      "DBG 11.600000604987144 (-5.5549774169921875, -6.218571186065674, 0.9361620984098317) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.010336605243629116",
+      "DBG 11.616667272523046 (-5.549032211303711, -6.210504055023193, 0.9358562228664329) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.009882924002440951",
+      "DBG 11.633333940058947 (-5.543085098266602, -6.202442169189453, 0.9355670102210007) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.009453869975939666",
+      "DBG 11.650000607594848 (-5.537139415740967, -6.194380283355713, 0.9352807935519776) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.009029406549911467",
+      "DBG 11.666667275130749 (-5.531189441680908, -6.186318874359131, 0.9350036268849519) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.008618225708861171",
+      "DBG 11.68333394266665 (-5.525236129760742, -6.178259372711182, 0.9347376025243913) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.008223458085362623",
+      "DBG 11.70000061020255 (-5.519283294677734, -6.170200347900391, 0.9344775841687455) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.007837711767097577",
+      "DBG 11.716667277738452 (-5.513326644897461, -6.16214656829834, 0.934222982412132) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.007459598990176897",
+      "DBG 11.733333945274353 (-5.507369518280029, -6.154092788696289, 0.9339771725351973) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.007094647488485872",
+      "DBG 11.750000612810254 (-5.501409530639648, -6.146040916442871, 0.9337395976094354) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.006741777280445005",
+      "DBG 11.766667280346155 (-5.495445251464844, -6.137989044189453, 0.933512948537147) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.006405023911711272",
+      "DBG 11.783333947882056 (-5.489480495452881, -6.129937648773193, 0.9332884564432469) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.006071455921806912",
+      "DBG 11.800000615417957 (-5.483514308929443, -6.121890544891357, 0.9330773025367436) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.00575760047579843",
+      "DBG 11.816667282953858 (-5.477546215057373, -6.1138458251953125, 0.9328659297870662) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.005443182541309488",
+      "DBG 11.83333395048976 (-5.4715776443481445, -6.105799674987793, 0.9326651655564929) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.0051447183121346995",
+      "DBG 11.85000061802566 (-5.46560525894165, -6.0977559089660645, 0.9324754330159885) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.004862444082275097",
+      "DBG 11.866667285561562 (-5.45963191986084, -6.089710712432861, 0.9322897535377003) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.004586259347339139",
+      "DBG 11.883333953097463 (-5.4536566734313965, -6.081669807434082, 0.9321109986835736) target (5.699999999999999, 8.85) obs_static False obs_dyn False cmd 0.6 -0.004320134372919782"
+    ],
+    "controller_output_omitted_lines": 634,
+    "wall_s": 34.1
+  },
+  "record": {
+    "variant": "gpu_gpt_oss_120b_pB56_a1_t1_test07",
+    "sim_seconds": 300.0,
+    "static_ok": true,
+    "verdict": "fail",
+    "final_dist_m": 26.169,
+    "collisions": 221,
+    "partners": [
+      "/World/arena_box_00"
+    ],
+    "first_collision_t": 6.9,
+    "time_to_goal_s": null,
+    "sim_time_s": 12.9,
+    "runtime_error": null,
+    "wall_s": 34.1,
+    "dbg_lines": 714,
+    "test": 7
+  }
+}

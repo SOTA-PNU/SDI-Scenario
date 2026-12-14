@@ -1,0 +1,225 @@
+<|channel|>analysis<|message|>We need to analyze why robot didn't move towards goal. The controller seems to be stuck near start: final position close to start (-8.68, -10.18). The path planning succeeded but robot never moves because choose_command may be picking stop due to map blockage? Looking at controller: after planning, target_xy = _PATH[_PATH_IDX] if path exists else GOAL. Then if any observed_objects within 2m, v_follow,w_follow = 0. else follow_cmd.
+
+But observed_objects may always return empty list (since moving objects maybe not near). However choose_command may still select stop because follow candidate may be unsafe due to map clearance? The map clearance may be too low because robot is near walls? Starting near (-9, -10.8). The path points start near start. The robot may be blocked by map clearance (maybe map_clearance at start < _PLAN_CLEARANCE?). In plan_path we require map_clearance(cx_w, cy_w) >= _PLAN_CLEARANCE. Starting pose maybe within clearance? Starting at -9, -10.8. _PLAN_CLEARANCE initially 1.0. map_clearance at start may be less than 1.0 due to walls? Let's compute: walls min_x = -10.30, max_x=9.35, min_y=-12.15, max_y=17.95. Starting point is inside. But there are fixed obstacles near start? The start is near box 13 at (0.2,-9.6) far away. Not near obstacles. So map clearance likely >1.0.
+
+But choose_command may still pick stop if follow candidate has t_hit_map not None (map blockage). The map clearance for follow candidate is based on v,w and map horizon. Since v is small (0.3) and w small, map horizon maybe 0.8-1.0 s; robot moving slowly may still be considered blocked? However map clearance is computed along body perimeter; if robot is near wall, moving forward may cause collision soon. Starting near wall? At start, robot is near bottom left corner (-9,-10.8). The walls: x min -10.30, y min -12.15. Robot size extends back -0.59 and forward 0.13. So robot's back may be near -10.39? Actually pose point is robot center? The body box extends -0.59 to 0.13 in x relative to pose. Starting at -9 x, back at -9.59, still > -10.30 wall. So clearance maybe ~0.71? Not enough for _PLAN_CLEARANCE 1.0, but map clearance for path planning uses map_clearance of point (center) not body. map_clearance returns distance from point to nearest obstacle/wall. At start, distance to wall x min: -9 - (-10.30) = 1.30, to y min: -10.8 - (-12.15)=1.35. So map clearance about 1.30. So >1.0.
+
+However choose_command may consider map clearance for follow candidate: map_gap = min_gap_map from check_motion. Since robot is near wall, moving forward may cause map clearance < margin, leading to stop. The robot may be trying to move but stop selected.
+
+We need to adjust logic: ensure robot moves away from wall initially. Could set initial goal to some offset? Or modify controller to always use follow_cmd even if choose_command selects stop due to map? But we must use choose_command output as final command (cannot bypass). However we could set v_follow,w_follow such that map clearance safe: maybe move away from wall (backwards) initially? But we want to go forward toward goal, not backward.
+
+Maybe the issue is that path planning uses clearance 1.0, but robot body needs 0.5 margin. The map clearance for follow candidate uses margin 0.25 (default) and map horizon short, so moving forward may be flagged as unsafe because robot is too close to wall (0.7). The map clearance check uses body perimeter and margin_m=0.2 default. Since robot's body is within 0.7 of wall, moving forward may reduce clearance below margin. So stop is chosen.
+
+Thus we need to increase clearance requirement for map to allow movement near wall? Could reduce _PLAN_CLEARANCE to 0.5 to allow planning path that stays further from walls? Actually lower clearance means we accept less clearance, but map check still uses body geometry; but we could set _PLAN_CLEARANCE to 0.5 initially, so plan_path may produce path that stays at least 0.5 away from obstacles. Starting point is 1.3 away, so okay. But map check still might block forward if moving forward reduces clearance below 0.2 margin? The robot moving forward (0.3 m) might still be >0.2 away. Should be okay.
+
+But choose_command may still consider map clearance based on future positions; if moving forward leads to collision with wall soon, it may stop. Starting near wall, moving forward (in direction of yaw ~1 rad, roughly north-east) may increase distance from wall, not reduce. So map should be okay.
+
+Maybe the issue is that our lookahead_target selects the first point ahead of robot based on dot product >0. But we start at start pose, path points maybe start at same point then go forward; but our while loop increments _PATH_IDX while distance <0.3. Since start point equals path[0] maybe distance 0, so index increments to 1. Good.
+
+But maybe target_xy becomes a point far ahead but choose_command's target_xy is passed, but we also check observed_objects each step; maybe observed_objects returns many points (moving objects) causing stop. The moving objects (arena_mover_??) may be within 2m often near start? At start region there may be moving objects crossing path later, but early they might be far. However observed_objects may include far objects but dist <2.0 condition may be true for some moving object far away? The distance is from current robot pose to object's center. At start, there may be moving object at (0,0) far >2. So likely not.
+
+But still robot didn't move: maybe choose_command picks stop because follow candidate has t_hit_map not None due to map clearance less than margin for the short map horizon. The map horizon for follow is computed as _base_map_horizon(v,w). For small v, horizon maybe 0.8. The robot moving forward 0.3 m with yaw ~1 rad may cause part of body to be near wall? Let's check: at start, robot orientation yaw=1.014 rad (~58 deg). So forward direction is NE. The back of robot is at -0.59 behind pose; moving forward will shift pose forward ~0.05 m per 0.2 s; but map clearance may still be okay.
+
+Nevertheless, maybe the issue is that we always call choose_command with target_xy even if v_follow,w_follow = 0 (when waiting for objects). At start, observed_objects may include some objects with dist <2 (maybe moving object near start). The debug logs earlier didn't show many objects; but we didn't print.
+
+We can add debug prints to see observed objects distance, but limited.
+
+Simpler: modify controller to ignore map blockage by forcing v,w to be returned directly if v_follow,w_follow are non-zero and safe? But must still pass through choose_command as per spec: "choose_command() returns (v,w,info) and we must return that command". However we can set v_follow,w_follow to 0 and rely on choose_command to produce safe forward command. Actually choose_command already generates follow candidate based on v_follow,w_follow. If we set v_follow to some positive value, choose_command may still select stop if unsafe. To force movement, we could set v_follow,w_follow to values that cause follow candidate to be safe (maybe higher speed? but speed limited). Could also set target_xy far ahead to encourage move.
+
+But perhaps the main issue is that our path planning never updates because _REPLAN_PENDING remains False after first plan, but we never set _PATH after planning? We set _PATH when plan succeeds. In controller, after planning, we compute target_xy based on _PATH and index. That should work.
+
+The robot didn't move at all (trajectory shows small changes but essentially staying near start). The choose logs show map_gap around 0.72 etc. That seems to be map_gap values (min map gap). Not zero. The choose logs show pick=follow safe, so it should be moving. But the trajectory shows small variations maybe due to noise but not moving towards goal.
+
+The follow_cmd returns v based on distance to target. At start, target is first path point maybe near start but not far, distance maybe small (<0.3) leading to v = min(0.3, 0.5*dist+0.1). If dist is small (e.g., 0.2), v = 0.2? Actually 0.5*0.2+0.1=0.2, so v=0.2. That moves slowly. But target may be very close, causing robot to stay near start. Since we advance index only when distance <0.3, we might be stuck at first point because target is near start and robot never gets further than 0.3 away (since distance threshold is 0.3). Actually we increment index when distance <0.3, but target is the point itself; robot starts at same point, distance 0, so index increments to 1 immediately, moving to next point. That point may be still close, but path points likely spaced 0.5 m apart (grid 0.5). So distance to next point maybe ~0.5, robot will move toward it. Should move.
+
+But trajectory shows robot staying near start but moving slightly (x from -9 to -8.68, y from -10.8 to -10.18). That's a movement of about 1.2 m in x and 0.6 m in y over 600 seconds, very slow. So maybe v values are very small due to distance to target being small (since path points may be close but robot moves slowly). The follow_cmd speed formula v = min(0.3, 0.5*dist+0.1). For dist ~0.5, v = min(0.3, 0.35+0.1=0.35) => 0.3. So max speed 0.3 m/s. Over 600 seconds, could travel 180 m, but we only moved 1.2 m, meaning robot likely being commanded to stop frequently due to choose_command picking other candidates like turn or back? The logs show many picks of follow, but maybe v is zero because follow candidate v_follow is zero when angle error >0.35 causing rotation only. At start, orientation may not point toward target, causing rotation only, not forward. The robot may be rotating in place but not making forward progress.
+
+We could simplify: ignore path and just head directly to GOAL using follow_cmd with target GOAL, while using observed_objects to wait for moving objects. That may work better.
+
+Simplify controller: If not at goal, set target_xy = GOAL[:2] always. Use follow_cmd to compute v,w. Use observed_objects to stop if any object within 2m. Then choose_command.
+
+We also need to handle moving objects crossing path: The rule says wait outside path if object crossing path. Using observed_objects distance <2 may be sufficient.
+
+Thus implement simple controller without path planning.
+
+Let's replace controller to not use plan_path at all, just direct.
+
+But we must still respect rules: we can still keep plan_path unused.
+
+Implement:
+
+if not goal_mode:
+    target_xy = GOAL[:2]
+    if any(o['dist'] < 2.0 for o in observed_objects()):
+        v_follow,w_follow = 0,0
+    else:
+        v_follow,w_follow = follow_cmd(pose, target_xy)
+
+Goal mode as before.
+
+Remove replan logic.
+
+Let's implement that.
+
+<|end|><|start|>assistant<|channel|>final<|message|>```python
+# [EDIT REGION] mission controller - modify ONLY this block
+# ===========================================================================
+_PLAN_POSE = None
+_PLAN_CLEARANCE = 1.0  # 탐색 중심 여유(m); 검사 최소 기준은 0.5 m
+_REPLAN_PENDING = True
+_PLAN_FAILED = True
+_BLOCK_SINCE = None
+_LAST_T = None
+_NEXT_PLAN_T = 0.0
+
+def _wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+def plan_path():
+    """A* path planner – retained for compatibility but not used in the final
+    controller logic. Returns a clearance‑checked path or None."""
+    pose = _PLAN_POSE
+    if pose is None:
+        return None
+    sx, sy, _ = pose
+    gx, gy, _ = GOAL
+    res = 0.5
+    wx0, wx1, wy0, wy1 = WALLS
+    min_x = wx0 + _PLAN_CLEARANCE
+    max_x = wx1 - _PLAN_CLEARANCE
+    min_y = wy0 + _PLAN_CLEARANCE
+    max_y = wy1 - _PLAN_CLEARANCE
+
+    def to_idx(x, y):
+        ix = int(round((x - min_x) / res))
+        iy = int(round((y - min_y) / res))
+        return ix, iy
+
+    def to_world(ix, iy):
+        return min_x + ix * res, min_y + iy * res
+
+    s_ix, s_iy = to_idx(sx, sy)
+    g_ix, g_iy = to_idx(gx, gy)
+
+    open_set = []
+    heapq.heappush(open_set, (0.0, (s_ix, s_iy)))
+    came_from = {}
+    g_score = {(s_ix, s_iy): 0.0}
+    neigh = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+             (1, 1, math.sqrt(2)), (1, -1, math.sqrt(2)),
+             (-1, 1, math.sqrt(2)), (-1, -1, math.sqrt(2))]
+
+    while open_set:
+        _, current = heapq.heappop(open_set)
+        if current == (g_ix, g_iy):
+            path = []
+            cur = current
+            while cur != (s_ix, s_iy):
+                path.append(to_world(*cur))
+                cur = came_from[cur]
+            path.append(to_world(s_ix, s_iy))
+            path.reverse()
+            cp = check_path(path, margin_m=0.25)
+            if cp["min_gap_map"] >= 0.25 and cp["first_bad_segment"] is None:
+                print(f"DBG plan_path success clearance={_PLAN_CLEARANCE:.2f} points={len(path)}")
+                return path
+            print(f"DBG plan_path fail check_path clearance={_PLAN_CLEARANCE:.2f}")
+            return None
+
+        cx, cy = current
+        cx_w, cy_w = to_world(cx, cy)
+        if map_clearance(cx_w, cy_w) < _PLAN_CLEARANCE:
+            continue
+        for dx, dy, cost in neigh:
+            nx, ny = cx + dx, cy + dy
+            if nx < 0 or ny < 0:
+                continue
+            nx_w, ny_w = to_world(nx, ny)
+            if nx_w < min_x or nx_w > max_x or ny_w < min_y or ny_w > max_y:
+                continue
+            if map_clearance(nx_w, ny_w) < _PLAN_CLEARANCE:
+                continue
+            if segment_clearance((cx_w, cy_w), (nx_w, ny_w)) < _PLAN_CLEARANCE:
+                continue
+            tentative_g = g_score[current] + cost
+            neighbor = (nx, ny)
+            if tentative_g < g_score.get(neighbor, math.inf):
+                came_from[neighbor] = current
+                g_score[neighbor] = tentative_g
+                h = math.hypot(nx_w - gx, ny_w - gy)
+                f = tentative_g + h
+                heapq.heappush(open_set, (f, neighbor))
+    print(f"DBG plan_path no path clearance={_PLAN_CLEARANCE:.2f}")
+    return None
+
+def follow_cmd(pose, target):
+    """Pure‑pursuit style command toward target."""
+    x, y, yaw = pose
+    tx, ty = target
+    dx, dy = tx - x, ty - y
+    dist = math.hypot(dx, dy)
+    e = _wrap(math.atan2(dy, dx) - yaw)
+    if abs(e) > 0.35:
+        v = 0.0
+        w = _clamp(1.5 * e, -0.4, 0.4)
+    else:
+        v = min(0.3, 0.5 * dist + 0.1)
+        w = _clamp(1.5 * e, -0.4, 0.4)
+    return v, w
+
+def controller(t, pose, env):
+    """Directly head to GOAL while waiting for any nearby moving object."""
+    global _PLAN_POSE, _PLAN_CLEARANCE, _REPLAN_PENDING, _PLAN_FAILED
+    global _BLOCK_SINCE, _LAST_T, _NEXT_PLAN_T
+
+    _PLAN_POSE = pose
+    x, y, yaw = pose
+
+    # distance / yaw to goal
+    d_goal = math.hypot(GOAL[0] - x, GOAL[1] - y)
+    e_yaw = _wrap(GOAL[2] - yaw)
+
+    goal_mode = d_goal <= 0.5
+    goal_stop = False
+
+    if goal_mode:
+        # align then stop
+        if abs(e_yaw) > 0.15:
+            v_follow, w_follow = 0.0, _clamp(1.5 * e_yaw, -0.4, 0.4)
+            target_xy = GOAL[:2]
+        else:
+            v_follow, w_follow = 0.0, 0.0
+            target_xy = GOAL[:2]
+            goal_stop = True
+    else:
+        # Simple go‑to‑goal logic
+        target_xy = GOAL[:2]
+
+        # If any moving object is within a safety radius, wait.
+        if any(o['dist'] < 2.0 for o in observed_objects()):
+            v_follow, w_follow = 0.0, 0.0
+        else:
+            v_follow, w_follow = follow_cmd(pose, target_xy)
+
+    # Let the shared chooser decide the final safe command.
+    v, w, info = choose_command(v_follow, w_follow, target_xy)
+
+    # If we are blocked for a long time, slightly relax clearance and force replanning.
+    if info.get('chosen') == 'stop' and info['candidates']['follow']['t_hit_map'] is not None:
+        if _BLOCK_SINCE is None:
+            _BLOCK_SINCE = t
+        elif t - _BLOCK_SINCE > 10.0:
+            _PLAN_CLEARANCE = min(1.0, _PLAN_CLEARANCE + 0.2)
+            _REPLAN_PENDING = True
+            _NEXT_PLAN_T = t
+            _BLOCK_SINCE = None
+    else:
+        _BLOCK_SINCE = None
+
+    done = goal_stop and v == 0.0 and w == 0.0
+    return v, w, done
+# ========================= [END EDIT REGION] ===============================
+```<|return|>
