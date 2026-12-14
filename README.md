@@ -32,11 +32,10 @@ def controller(t, pose, env) -> (v, w, done):   # called every 1/60 s
 
 Isaac Sim then judges the run with three oracles: goal reached (position and yaw tolerance), no chassis contact, and an optional time limit. Code that passes static checks can still fail in physics, so every verdict in this repository comes from a simulated run.
 
-The benchmark has three scene groups and three experiment series.
+The benchmark has two scenes and three experiment series.
 
 | Part | Folder | What it tests |
 |---|---|---|
-| Level ladder L0-L3 | [`levels/`](levels/), [`scenarios/`](scenarios/) | Driving straight, turning and final alignment, avoiding a visible box, avoiding it within a time limit |
 | Accident scene | [`accident_scene/`](accident_scene/) | A 0.25 m box hidden below the 0.35 m scan plane |
 | Warehouse arena | [`accident_scene/arena/`](accident_scene/arena/) | Corner-to-corner drive past 14 static boxes and 5 moving obstacles |
 | Series A | arena, single agent | Prompt variants for route following and route design (A-1 to A-4T) |
@@ -45,14 +44,17 @@ The benchmark has three scene groups and three experiment series.
 
 Most of the detailed records are written in Korean. The English summaries below point to them.
 
+The earlier L0-L3 level ladder (2026-08) and its folders `levels/level0-3`, `levels_zero2level/`, `scenarios/` and `portable-env/` are no longer developed and were removed in 2026-12. They remain in the git history, for example at commit `9f59125`.
+
 ## News
 
+- **2026-12** Removed the L0-L3 level ladder and the other folders that are no longer developed. `levels/` now holds only the shared harness.
 - **2026-12** Replay videos of the passing C-3 and C-4 controllers, recorded from the graded trajectories.
 - **2026-11-23** Series C results C-2 to C-8b, including analyst input facts and start-code selection (rollback). See [`RESULTS_C_SERIES.md`](accident_scene/arena/RESULTS_C_SERIES.md).
 - **2026-11-15** Re-evaluation of the B-series failures: did the model name the cause of its own failed run?
 - **2026-11-14** Arena benchmark snapshot, Isaac Sim setup kit and B-5-29 preparation (robot speeds x5).
 - **2026-11-11** B-5-28 passes 4/4 on graded runs with moving obstacles. Four extra runs (a4-a7) also pass.
-- **2026-08-03** Level ladder L0-L3 verified in Isaac Sim 4.5 with base (fail) and solution (pass) runs.
+- **2026-08-03** Level ladder L0-L3 verified in Isaac Sim 4.5 with base (fail) and solution (pass) runs. Removed from the tree in 2026-12.
 
 ## Results
 
@@ -94,24 +96,12 @@ gpt-oss-120b, served with vLLM on one GPU, writes the controller and may test it
 
 B-5-28 is the first prompt to meet the 4/4 criterion, and the extra runs a4-a7 also passed 4/4. The record adds a caveat: the eight generated codes all differ, yet three of the extra runs match to three decimals in goal time, distance and yaw, which suggests the base decides most of the driving. The prompt-by-prompt history from B-1 is in [`REPORT.md`](accident_scene/arena/REPORT.md).
 
-### Level ladder
-
-| Level | Adds | Base runner | Solution runner |
-|---|---|---|---|
-| L0 | goal 2.0 m ahead | FAIL, no control code | PASS, 2.63 s |
-| L1 | goal behind the robot, yaw tolerance | FAIL, 360 contacts | PASS, 11.85 s |
-| L2 | a visible 1.0 m box mid-path | FAIL, head-on contact | PASS, 15.25 s |
-| L3 | the same box near the goal, 12 s limit | FAIL on time only, 15.433 s | PASS, 8.283 s |
-
-The base of level N is the solution of level N-1. Details: [`levels/README.md`](levels/README.md), [`scenarios/LEVELS.md`](scenarios/LEVELS.md), [`docs/levels_overview_ko.md`](docs/levels_overview_ko.md).
-
 ## Videos
 
 GitHub plays these files in the browser.
 
 | Run | Video |
 |---|---|
-| L0-L3 solutions | [L0](levels/level0/results/l0_solution_1280.mp4), [L1](levels/level1/results/l1_solution_1280.mp4), [L2](levels/level2/results/l2_solution_1280.mp4), [L3](levels/level3/results/l3_solution_1280.mp4) |
 | C-3 turn 9, three graded placements | [placement 1](accident_scene/arena/results/c3t9_videos/c3t9_s703835495_replay.mp4), [placement 2](accident_scene/arena/results/c3t9_videos/c3t9_s608347243_replay.mp4), [placement 3](accident_scene/arena/results/c3t9_videos/c3t9_s399016924_replay.mp4) |
 | C-4 turn 2 | [placement 4](accident_scene/arena/results/c4t2_videos/c4t2_s1884339750_replay.mp4) |
 | Series B (B-1 to B-4) | [`results/b_videos/`](accident_scene/arena/results/b_videos/) |
@@ -141,9 +131,7 @@ MAMBA_ROOT_PREFIX=$HOME/carter_ws/mamba PYTHONNOUSERSITE=1 $HOME/carter_ws/tools
 CARTER_WS=$HOME/carter_ws CARTER_REPO=$HOME/SDI-Scenario bash setup/install.sh
 ```
 
-The smoke test should end with `VERDICT: cmd_vel drive WORKS, odom sub WORKS`. The installer also places a wrapper at `$CARTER_WS/tools/bin/carter-run`. Its exit code is 0 for PASS, 1 for FAIL, 2 when the ROS 2 bridge failed and 75 when another Isaac run is active. An older installer with the same layout is in [`portable-env/`](portable-env/).
-
-`levels/run_isaac.sh` still defaults `CARTER_WS` to the original author's workspace, so export `CARTER_WS` before running the level scripts.
+The smoke test should end with `VERDICT: cmd_vel drive WORKS, odom sub WORKS`. The installer also places a wrapper at `$CARTER_WS/tools/bin/carter-run`. Its exit code is 0 for PASS, 1 for FAIL, 2 when the ROS 2 bridge failed and 75 when another Isaac run is active.
 
 Open models (optional):
 
@@ -161,17 +149,6 @@ curl -s localhost:8420/v1/models
 Serve scripts for Qwen3.6-27B, Gemma 4 31B and EXAONE 4.5 33B are in the same folder.
 
 ## Quick Start
-
-**Level ladder**
-
-```bash
-export CARTER_WS=$HOME/carter_ws ROS_DOMAIN_ID=17
-bash levels/run_isaac.sh levels/level0/base_carter_run.py       # about 1.5 min, FAIL
-bash levels/run_isaac.sh levels/level0/solution_carter_run.py   # PASS
-python3 levels/common/check_edit_region.py levels/level0/<your>_carter_run.py   # edits stay inside [EDIT REGION]
-```
-
-The verdict is the `verdict` field of `levels/levelN/results/<name>_result.json`, not the exit code. See [`QUICKSTART.md`](QUICKSTART.md).
 
 **Grade an arena submission**
 
@@ -215,6 +192,19 @@ bash record_c3t9_replay.sh                                  # full clips, result
 
 The robot is placed on the graded trajectory and the moving obstacles follow the graded seed, with no controller and no physics. Frames are path traced (8 samples per pixel, 1920x1080) and labelled by `annotate_video.py`. The same script pattern is in `record_c4t2_replay.sh` and `record_b5_pass_videos.sh`.
 
+Recording switches, read by the harness (`levels/common/carter_env.py`, `accident_scene/arena/arena_harness.py`) and, for the camera, by the runner files:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CARTER_RECORD` | off | any value turns frame recording on |
+| `CARTER_RECORD_DIR` | `results/frames_<variant>` | where frames are written |
+| `CARTER_RECORD_EVERY` | 2 | physics steps per captured frame (60 / value = fps) |
+| `CARTER_RECORD_EXT` | png | frame format |
+| `CARTER_RECORD_SIZE` | 1280x720 | render size such as `1920x1080` |
+| `CARTER_RECORD_RENDER` | pathtracing | `realtime` keeps the RTX real-time renderer |
+| `CARTER_RECORD_SPP` | 8 | path tracer samples per pixel |
+| `CARTER_RECORD_VIEW` | topdown | `follow` uses a camera that follows the robot |
+
 ## Benchmark Details
 
 **Arena task.** Start (-9.0, -10.8, yaw 1.0138) and goal (8.0, 16.5, yaw 1.0138) are opposite corners of the warehouse. A run passes with final distance at most 0.75 m, yaw error at most 0.26 rad and zero chassis contacts. Official grading with moving obstacles counts contacts on all robot links (`CARTER_CONTACT_ALL_LINKS=1`).
@@ -233,10 +223,7 @@ The robot is placed on the graded trajectory and the moving obstacles follow the
 
 ```
 SDI-Scenario/
-├── levels/                 L0-L3 base and solution runners, harness (common/carter_env.py), checkers, launcher
-├── levels_zero2level/      one shared base for all levels with minimal prompts
-├── scenarios/              level YAMLs, LEVELS.md, max_time_to_goal oracle
-├── portable-env/           older Isaac Sim 4.5 installer tarball
+├── levels/                 shared harness only: run_isaac.sh launcher, common/carter_env.py, check_edit_region.py, probe_scene.py
 ├── accident_scene/
 │   ├── REPORT.md           accident scene (hidden low box)
 │   └── arena/
@@ -254,8 +241,10 @@ SDI-Scenario/
 │           ├── analysis/                analysis outputs cited by REPORT.md
 │           ├── c3t9_videos/, c4t2_videos/, b_videos/                        videos
 │           └── <variant>_result.json, _trajectory.csv, _movers.json         graded runs
-└── docs/                   README assets, earlier level-ladder overview (Korean)
+└── docs/                   README assets
 ```
+
+Do not rename or move `levels/`. The installed `carter-run` wrapper calls `levels/run_isaac.sh`, hundreds of recorded runners add `levels/common` to their import path, and the installer kit treats a missing `levels/common` as an empty checkout. See [`levels/README.md`](levels/README.md).
 
 The passing Series C code is in `results/turns/prompt_c3_turn9/`, `prompt_c4_turn2/` and `prompt_c72_turn3/`.
 
@@ -282,7 +271,7 @@ There is no paper for this repository yet. If you use it, please cite the reposi
 
 ## Acknowledgements
 
-The level scenarios derive from `scenarios/nova_carter_warehouse_goal.yaml` of [yongjunshin/cv-infra-user](https://github.com/yongjunshin/cv-infra-user), and `scenarios/max_time_to_goal.py` follows its plugin example. The scenes and the robot model come from NVIDIA Isaac Sim. Open models were served with [vLLM](https://github.com/vllm-project/vllm) and with furiosa-llm on FuriosaAI RNGD.
+The earlier level scenarios, removed in 2026-12, derived from `scenarios/nova_carter_warehouse_goal.yaml` of [yongjunshin/cv-infra-user](https://github.com/yongjunshin/cv-infra-user). The scenes and the robot model come from NVIDIA Isaac Sim. Open models were served with [vLLM](https://github.com/vllm-project/vllm) and with furiosa-llm on FuriosaAI RNGD.
 
 ## License
 
