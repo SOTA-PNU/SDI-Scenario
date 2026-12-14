@@ -5,8 +5,8 @@ base_carter_run.py and must modify ONLY the marked block to pass the level.
 This checker enforces that the reference answer (solution_carter_run.py)
 honours the same rule, so base->solution diffs are exactly the answer key.
 
-Usage:  python check_edit_region.py levels/level0 [levels/level1 ...]
-        python check_edit_region.py levels/level1/my_carter_run.py [...]
+Usage:  python check_edit_region.py accident_scene/arena/<variant>_carter_run.py [...]
+        python check_edit_region.py <folder with base_carter_run.py and solution_carter_run.py>
 
 A folder argument checks its base vs solution; a .py argument checks that
 file against base_carter_run.py in the same folder (use this to validate

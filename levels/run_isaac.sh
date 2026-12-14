@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Run a python script inside this host's Isaac Sim environment.
-#   usage: levels/run_isaac.sh levels/level0/base_carter_run.py [args...]
+#   usage: levels/run_isaac.sh accident_scene/arena/<variant>_carter_run.py [args...]
+#   (normally called through the installed carter-run wrapper, which exports CARTER_WS)
 #
 # Mirrors carter_ws/nova_carter_sim/scripts/isaac_python.sh (the bringup-proven
-# launcher) so the level experiments do not depend on that repo's checkout.
+# launcher) so the arena runs do not depend on that repo's checkout.
 set -euo pipefail
 
-export CARTER_WS="${CARTER_WS:-/home/jun/carter_ws}"
+export CARTER_WS="${CARTER_WS:-$HOME/carter_ws}"
 export MAMBA_ROOT_PREFIX="$CARTER_WS/mamba"
 
 export OMNI_KIT_ACCEPT_EULA=YES
